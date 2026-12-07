@@ -119,6 +119,15 @@ def run_research(
     root = Path(run_root) if run_root is not None else runs_dir()
     run_dir = root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    data_note = ""
+    if store is not None:
+        try:
+            row = store._conn.execute(
+                "SELECT note FROM dataset_versions WHERE id = ?", (dataset.id,)
+            ).fetchone()
+            data_note = (row["note"] if row else "") or ""
+        except Exception:
+            data_note = ""
     meta = {
         "run_id": run_id,
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -126,6 +135,7 @@ def run_research(
         "dataset_name": dataset.name,
         "dataset_source": dataset.source,
         "dataset_hash": dataset.content_hash,
+        "dataset_note": data_note,
         "code_version": __version__,
         "git_commit": git_commit(),
         "seed": config.seed,
@@ -161,6 +171,21 @@ def run_research(
             metrics_json=json.dumps(metrics, ensure_ascii=False),
         )
     return {"run_dir": run_dir, "meta": meta, "metrics": metrics, "result": result, "factors": factors}
+
+
+def run_from_dataset(
+    dataset_id: int,
+    config: BacktestConfig | None = None,
+    store_root: Path | None = None,
+    run_root: Path | None = None,
+) -> dict:
+    """只读本地库中的数据集做研究，不访问网络。"""
+    store = DataStore(Path(store_root) if store_root is not None else store_dir())
+    try:
+        dataset = store.load(dataset_id)
+        return run_research(dataset, config or BacktestConfig(), store=store, run_root=run_root, export_qlib=False)
+    finally:
+        store.close()
 
 
 def run_demo(

@@ -291,21 +291,176 @@ def load_fixture_bundle(root: Path | None = None) -> FixtureBundle:
     )
 
 
+def _sina_symbol(code: str, exchange_hint: str | None = None) -> str:
+    text = str(code).strip().lower()
+    if text.startswith(("sh", "sz", "bj")) and len(text) >= 8:
+        return text
+    digits = "".join(ch for ch in text if ch.isdigit()).zfill(6)
+    symbol = to_exchange_symbol(digits, exchange_hint)
+    prefix = {"SH": "sh", "SZ": "sz", "BJ": "bj"}[symbol.split(".")[-1]]
+    return f"{prefix}{digits}"
+
+
+def map_index_constituents_with_in_dates(raw: pd.DataFrame, index_code: str, fetch_date: date) -> pd.DataFrame:
+    """用纳入日期作为 in_date。仍缺已调出成分，存在幸存者偏差。"""
+    if raw is None or raw.empty:
+        return snapshot_constituents([], index_code, fetch_date)
+    code_col = _pick(raw, "品种代码", "成分券代码", "code", "symbol")
+    if code_col is None:
+        raise ValueError(f"成分表无法识别代码列，实际列: {list(raw.columns)}")
+    exchange_col = _pick(raw, "交易所", "exchange")
+    in_col = _pick(raw, "纳入日期", "in_date", "日期")
+    rows = []
+    for record in raw.to_dict("records"):
+        exchange = None if exchange_col is None else record.get(exchange_col)
+        symbol = to_exchange_symbol(record[code_col], exchange)
+        in_date = as_date(record.get(in_col)) if in_col else None
+        rows.append(
+            {
+                "index_code": index_code,
+                "symbol": symbol,
+                "in_date": in_date or fetch_date,
+                "out_date": None,
+            }
+        )
+    return pd.DataFrame(rows, columns=["index_code", "symbol", "in_date", "out_date"])
+
+
+def map_dividend_splits(raw: pd.DataFrame) -> pd.DataFrame:
+    """把历史分红送转映射成除权日 split_ratio。约定送转字段为每 10 股。"""
+    columns = ["ex_date", "split_ratio", "cash_div"]
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=columns)
+    ex_col = _pick(raw, "除权除息日", "ex_date")
+    stock_col = _pick(raw, "送股", "送股比例")
+    transfer_col = _pick(raw, "转增", "转增比例")
+    cash_col = _pick(raw, "派息", "派息比例")
+    status_col = _pick(raw, "进度", "status")
+    if ex_col is None:
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for record in raw.to_dict("records"):
+        if status_col is not None:
+            status = str(record.get(status_col) or "")
+            if status and ("实施" not in status) and ("已" not in status):
+                continue
+        ex_date = as_date(record.get(ex_col))
+        if ex_date is None:
+            continue
+        bonus = float(record.get(stock_col) or 0) if stock_col else 0.0
+        transfer = float(record.get(transfer_col) or 0) if transfer_col else 0.0
+        cash = float(record.get(cash_col) or 0) if cash_col else 0.0
+        split_ratio = 1.0 + (bonus + transfer) / 10.0
+        rows.append({"ex_date": ex_date, "split_ratio": split_ratio, "cash_div": cash})
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    frame = pd.DataFrame(rows)
+    return frame.groupby("ex_date", as_index=False).agg({"split_ratio": "prod", "cash_div": "sum"})
+
+
+def apply_split_ratios(bars: pd.DataFrame, splits: pd.DataFrame) -> pd.DataFrame:
+    if bars is None or bars.empty:
+        return bars
+    frame = bars.copy()
+    frame["split_ratio"] = 1.0
+    if splits is None or splits.empty:
+        return frame
+    lookup = {as_date(row["ex_date"]): float(row["split_ratio"]) for row in splits.to_dict("records")}
+    frame["split_ratio"] = frame["date"].map(lambda day: lookup.get(as_date(day), 1.0))
+    return frame
+
+
 class AkshareClient:
+    """优先走新浪/腾讯日线，避开东方财富 push2 限流；财务与部分字段仍可能走东财。"""
+
     def stock_hist(self, code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
-        return _ak().stock_zh_a_hist_em(symbol=code, period="daily", start_date=start, end_date=end, adjust=adjust)
+        ak = _ak()
+        sina = _sina_symbol(code)
+        errors: list[str] = []
+        for label, call in (
+            ("sina", lambda: ak.stock_zh_a_hist_sina(symbol=sina, period="daily", start_date=start, end_date=end, adjust=adjust or "")),
+            ("tx", lambda: ak.stock_zh_a_hist_tx(symbol=sina, start_date=start, end_date=end, adjust=adjust or "")),
+            ("em", lambda: ak.stock_zh_a_hist_em(symbol=code.split(".")[0] if "." in code else code, period="daily", start_date=start, end_date=end, adjust=adjust or "")),
+        ):
+            try:
+                frame = call()
+                if frame is not None and not frame.empty:
+                    return frame
+                errors.append(f"{label}:empty")
+            except Exception as exc:  # 上游接口不稳，逐个降级
+                errors.append(f"{label}:{exc}")
+        raise RuntimeError("股票行情失败: " + " | ".join(errors))
 
     def etf_hist(self, code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
-        return _ak().fund_etf_hist_em(symbol=code, period="daily", start_date=start, end_date=end, adjust=adjust)
+        ak = _ak()
+        sina = _sina_symbol(code)
+        errors: list[str] = []
+        # 新浪 ETF 无复权参数，先取未复权再按需近似；东财可带 adjust。
+        try:
+            frame = ak.fund_etf_hist_sina(symbol=sina)
+            if frame is not None and not frame.empty:
+                frame = frame.copy()
+                frame["date"] = frame["date"].map(as_date)
+                start_d = as_date(start)
+                end_d = as_date(end)
+                frame = frame[(frame["date"] >= start_d) & (frame["date"] <= end_d)]
+                if adjust in {"hfq", "qfq"}:
+                    # 无独立复权序列时返回空，让上层用未复权+因子1
+                    return frame.iloc[0:0]
+                if not frame.empty:
+                    return frame
+            errors.append("sina:empty")
+        except Exception as exc:
+            errors.append(f"sina:{exc}")
+        try:
+            digits = "".join(ch for ch in code if ch.isdigit()).zfill(6)
+            frame = ak.fund_etf_hist_em(symbol=digits, period="daily", start_date=start, end_date=end, adjust=adjust or "")
+            if frame is not None and not frame.empty:
+                return frame
+            errors.append("em:empty")
+        except Exception as exc:
+            errors.append(f"em:{exc}")
+        raise RuntimeError("ETF 行情失败: " + " | ".join(errors))
 
     def trade_calendar(self) -> pd.DataFrame:
         return _ak().calendar_trade_date_hist_sina()
 
     def index_constituents(self, index_code: str) -> pd.DataFrame:
-        return _ak().index_stock_cons_csindex(symbol=index_code.split(".")[0])
+        ak = _ak()
+        code = index_code.split(".")[0]
+        errors: list[str] = []
+        for label, call in (
+            ("em_cons", lambda: ak.index_stock_cons(symbol=code)),
+            ("csindex", lambda: ak.index_stock_cons_csindex(symbol=code)),
+            ("sina", lambda: ak.index_stock_cons_sina(symbol=code)),
+        ):
+            try:
+                frame = call()
+                if frame is not None and not frame.empty:
+                    return frame
+                errors.append(f"{label}:empty")
+            except Exception as exc:
+                errors.append(f"{label}:{exc}")
+        raise RuntimeError("成分股失败: " + " | ".join(errors))
 
     def finance(self, symbol: str) -> pd.DataFrame:
-        return _ak().stock_financial_analysis_indicator_em(symbol=symbol)
+        ak = _ak()
+        errors: list[str] = []
+        try:
+            return ak.stock_financial_analysis_indicator_em(symbol=symbol)
+        except Exception as exc:
+            errors.append(f"em:{exc}")
+        try:
+            digits = symbol.split(".")[0]
+            return ak.stock_financial_analysis_indicator(symbol=digits)
+        except Exception as exc:
+            errors.append(f"ths:{exc}")
+        raise RuntimeError("财务失败: " + " | ".join(errors))
+
+    def dividend_splits(self, symbol: str) -> pd.DataFrame:
+        ak = _ak()
+        digits = symbol.split(".")[0]
+        return ak.stock_history_dividend_detail(symbol=digits, indicator="分红")
 
 
 def _ak():
@@ -317,7 +472,7 @@ def _ak():
 
 
 class AkshareProvider:
-    """AKShare 接入。它不是商业数据许可证，只适合研究抓取。成分接口按当前快照处理。"""
+    """AKShare 接入。它不是商业数据许可证，只适合研究抓取。日线优先新浪/腾讯；成分尽量保留纳入日期，但仍缺调出样本。"""
 
     def __init__(self, client: MarketDataClient | None = None):
         self.client = client or AkshareClient()
@@ -330,6 +485,37 @@ class AkshareProvider:
         index_code: str | None = None,
         fetch_date: date | None = None,
         with_fundamentals: bool = True,
+        with_splits: bool = True,
+        progress: bool = True,
+    ) -> FixtureBundle:
+        import socket
+
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(45)
+        try:
+            return self._fetch_impl(
+                symbols,
+                start,
+                end,
+                index_code=index_code,
+                fetch_date=fetch_date,
+                with_fundamentals=with_fundamentals,
+                with_splits=with_splits,
+                progress=progress,
+            )
+        finally:
+            socket.setdefaulttimeout(old_timeout)
+
+    def _fetch_impl(
+        self,
+        symbols: list[str],
+        start: date,
+        end: date,
+        index_code: str | None = None,
+        fetch_date: date | None = None,
+        with_fundamentals: bool = True,
+        with_splits: bool = True,
+        progress: bool = True,
     ) -> FixtureBundle:
         fetch_date = fetch_date or end
         calendar_raw = self.client.trade_calendar()
@@ -347,7 +533,10 @@ class AkshareProvider:
         errors = []
         start_text = start.strftime("%Y%m%d")
         end_text = end.strftime("%Y%m%d")
-        for symbol in symbols:
+        total = len(symbols)
+        for index, symbol in enumerate(symbols, start=1):
+            if progress:
+                print(f"[{index}/{total}] {symbol}", flush=True)
             try:
                 asset_type = infer_asset_type(symbol)
                 lot_size, limit_pct = board_rules(symbol, asset_type)
@@ -365,6 +554,12 @@ class AkshareProvider:
                 mapped["split_ratio"] = 1.0
                 mapped["limit_up"] = pd.NA
                 mapped["limit_down"] = pd.NA
+                if with_splits and asset_type == "stock" and hasattr(self.client, "dividend_splits"):
+                    try:
+                        splits = map_dividend_splits(self.client.dividend_splits(symbol))
+                        mapped = apply_split_ratios(mapped, splits)
+                    except Exception as exc:
+                        errors.append(f"{symbol} 公司行为跳过: {exc}")
                 bar_parts.append(mapped)
                 symbol_rows.append(
                     {
@@ -396,7 +591,14 @@ class AkshareProvider:
         constituents = pd.DataFrame(columns=["index_code", "symbol", "in_date", "out_date"])
         if index_code:
             raw_cons = self.client.index_constituents(index_code)
-            constituents = map_constituent_snapshot(raw_cons, index_code, fetch_date)
+            if _pick(raw_cons, "纳入日期", "in_date") is not None:
+                constituents = map_index_constituents_with_in_dates(raw_cons, index_code, fetch_date)
+                errors.append(
+                    "成分股使用当前样本的纳入日期作为 in_date；已调出成分不会出现，存在幸存者偏差。"
+                )
+            else:
+                constituents = map_constituent_snapshot(raw_cons, index_code, fetch_date)
+                errors.append("成分股按抓取日快照入库，不会回填历史。")
         fundamentals = pd.concat(fund_parts, ignore_index=True) if fund_parts else pd.DataFrame(
             columns=["symbol", "report_period", "announce_date", "bps"]
         )

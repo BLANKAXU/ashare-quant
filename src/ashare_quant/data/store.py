@@ -90,7 +90,56 @@ class DataStore:
         )
         self._conn.commit()
 
+    def list_datasets(self) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT id, name, source, content_hash, created_at, note FROM dataset_versions ORDER BY id"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_id(self, source: str | None = None) -> int | None:
+        if source:
+            row = self._conn.execute(
+                "SELECT id FROM dataset_versions WHERE source = ? ORDER BY id DESC LIMIT 1",
+                (source,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT id FROM dataset_versions ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return None if row is None else int(row["id"])
+
+    def coverage(self, dataset_id: int) -> dict:
+        dataset = self.load(dataset_id)
+        bars = dataset.bars
+        if bars is None or bars.empty:
+            return {
+                "dataset_id": dataset_id,
+                "name": dataset.name,
+                "source": dataset.source,
+                "n_symbols": int(len(dataset.symbols)),
+                "n_bars": 0,
+                "start": None,
+                "end": None,
+                "n_calendar": len(dataset.calendar),
+                "n_constituents": int(len(dataset.constituents)),
+            }
+        return {
+            "dataset_id": dataset_id,
+            "name": dataset.name,
+            "source": dataset.source,
+            "n_symbols": int(dataset.bars["symbol"].nunique()),
+            "n_bars": int(len(bars)),
+            "start": min(bars["date"]).isoformat() if len(bars) else None,
+            "end": max(bars["date"]).isoformat() if len(bars) else None,
+            "n_calendar": len(dataset.calendar),
+            "n_constituents": int(len(dataset.constituents)),
+            "note": self._conn.execute(
+                "SELECT note FROM dataset_versions WHERE id = ?", (dataset_id,)
+            ).fetchone()["note"],
+        }
+
     def find_by_hash(self, content_hash: str) -> int | None:
+
         row = self._conn.execute(
             "SELECT id FROM dataset_versions WHERE content_hash = ? ORDER BY id DESC LIMIT 1",
             (content_hash,),
@@ -135,6 +184,110 @@ class DataStore:
         self._write_fundamentals(dataset_id, fundamentals)
         self._conn.commit()
         return self.load(dataset_id)
+
+
+    def extend(
+        self,
+        dataset_id: int,
+        *,
+        bars: pd.DataFrame,
+        symbols: pd.DataFrame | None = None,
+        calendar: list | None = None,
+        constituents: pd.DataFrame | None = None,
+        fundamentals: pd.DataFrame | None = None,
+        note: str | None = None,
+    ) -> Dataset:
+        """把新抓取的行情增量合并进已有数据集，按 (date, symbol) 去重保留最新。"""
+        existing = self.load(dataset_id)
+        merged_bars = existing.bars
+        if bars is not None and not bars.empty:
+            merged_bars = pd.concat([existing.bars, normalize_bars(bars)], ignore_index=True)
+            merged_bars = merged_bars.drop_duplicates(subset=["date", "symbol"], keep="last")
+            merged_bars = merged_bars.sort_values(["symbol", "date"]).reset_index(drop=True)
+        merged_symbols = existing.symbols
+        if symbols is not None and not symbols.empty:
+            merged_symbols = pd.concat([existing.symbols, symbols], ignore_index=True)
+            merged_symbols = merged_symbols.drop_duplicates(subset=["symbol"], keep="last")
+        merged_calendar = list(existing.calendar)
+        if calendar:
+            merged_calendar = sorted({day for day in list(existing.calendar) + list(calendar) if day is not None})
+        merged_constituents = existing.constituents
+        if constituents is not None and not constituents.empty:
+            if existing.constituents is None or existing.constituents.empty:
+                merged_constituents = constituents
+            else:
+                merged_constituents = pd.concat([existing.constituents, constituents], ignore_index=True)
+                merged_constituents = normalize_constituents(merged_constituents)
+                merged_constituents = merged_constituents.drop_duplicates(
+                    subset=["index_code", "symbol", "in_date"], keep="last"
+                )
+        merged_fundamentals = existing.fundamentals
+        if fundamentals is not None and not fundamentals.empty:
+            merged_fundamentals = pd.concat([existing.fundamentals, fundamentals], ignore_index=True)
+            subset = [col for col in ("symbol", "report_period") if col in merged_fundamentals.columns]
+            if subset:
+                merged_fundamentals = merged_fundamentals.drop_duplicates(subset=subset, keep="last")
+        digest = hash_frames(
+            {
+                "bars": normalize_bars(merged_bars),
+                "symbols": merged_symbols,
+                "constituents": normalize_constituents(merged_constituents)
+                if len(merged_constituents)
+                else merged_constituents,
+                "fundamentals": merged_fundamentals,
+            }
+        )
+        self._conn.execute("DELETE FROM symbols WHERE dataset_id = ?", (dataset_id,))
+        self._conn.execute("DELETE FROM calendar WHERE dataset_id = ?", (dataset_id,))
+        self._conn.execute("DELETE FROM index_constituents WHERE dataset_id = ?", (dataset_id,))
+        self._write_symbols(dataset_id, merged_symbols)
+        self._write_calendar(dataset_id, merged_calendar)
+        self._write_constituents(dataset_id, merged_constituents)
+        self._replace_bars(dataset_id, merged_bars)
+        self._write_fundamentals(dataset_id, merged_fundamentals)
+        note_value = note
+        if note_value is None:
+            row = self._conn.execute("SELECT note FROM dataset_versions WHERE id = ?", (dataset_id,)).fetchone()
+            note_value = row["note"] if row else ""
+        self._conn.execute(
+            "UPDATE dataset_versions SET content_hash = ?, note = ? WHERE id = ?",
+            (digest, note_value, dataset_id),
+        )
+        self._conn.commit()
+        return self.load(dataset_id)
+
+    def missing_range(self, dataset_id: int, start, end) -> tuple:
+        """返回相对本地行情覆盖仍缺的闭区间；已覆盖则 (None, None)。
+
+        以本地 bars 的日期范围为准。请求起点早于首根 K 线但终点已覆盖时，
+        只有在数据集交易日历里确实存在缺口交易日才需要补拉。
+        """
+        from datetime import timedelta
+
+        cov = self.coverage(dataset_id)
+        want_start = as_date(start)
+        want_end = as_date(end)
+        if want_start is None or want_end is None:
+            return start, end
+        if not cov["start"] or not cov["end"]:
+            return want_start, want_end
+        have_start = as_date(cov["start"])
+        have_end = as_date(cov["end"])
+        if want_start >= have_start and want_end <= have_end:
+            return None, None
+
+        dataset = self.load(dataset_id)
+        calendar = [day for day in dataset.calendar if day is not None]
+        if want_end <= have_end and want_start < have_start:
+            gap_days = [day for day in calendar if want_start <= day < have_start]
+            if not gap_days:
+                return None, None
+            return gap_days[0], gap_days[-1]
+        if want_start >= have_start and want_end > have_end:
+            return have_end + timedelta(days=1), want_end
+        if want_start < have_start and want_end > have_end:
+            return want_start, want_end
+        return want_start, want_end
 
     def load(self, dataset_id: int) -> Dataset:
         row = self._conn.execute("SELECT * FROM dataset_versions WHERE id = ?", (dataset_id,)).fetchone()
@@ -249,6 +402,19 @@ class DataStore:
             path = self.root / "bars" / f"dataset_id={dataset_id}" / f"year={year}"
             path.mkdir(parents=True, exist_ok=True)
             part.drop(columns=["year"]).to_parquet(path / "bars.parquet", index=False)
+
+    def _replace_bars(self, dataset_id: int, bars: pd.DataFrame) -> None:
+        root = self.root / "bars" / f"dataset_id={dataset_id}"
+        if root.exists():
+            for path in root.glob("year=*"):
+                file = path / "bars.parquet"
+                if file.exists():
+                    file.unlink()
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+        self._write_bars(dataset_id, bars)
 
     def _read_bars(self, dataset_id: int) -> pd.DataFrame:
         root = self.root / "bars" / f"dataset_id={dataset_id}"

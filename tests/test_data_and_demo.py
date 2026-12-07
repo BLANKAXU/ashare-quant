@@ -165,3 +165,83 @@ def test_demo_writes_chinese_report(tmp_path, monkeypatch):
     loaded = load_fixture_bundle()
     assert "000001.SZ" in set(loaded.symbols["symbol"])
     assert not symbols({"symbol": "000001.SZ"}).empty
+
+
+def test_dividend_split_ratio_and_index_in_dates():
+    from ashare_quant.data.providers import (
+        apply_split_ratios,
+        map_dividend_splits,
+        map_index_constituents_with_in_dates,
+    )
+
+    raw = pd.DataFrame(
+        {
+            "除权除息日": ["2024-06-12", "2024-01-15"],
+            "送股": [0, 1],
+            "转增": [0, 0],
+            "派息": [1.0, 0.0],
+            "进度": ["实施", "实施"],
+        }
+    )
+    splits = map_dividend_splits(raw)
+    assert float(splits.set_index("ex_date").loc[date(2024, 1, 15), "split_ratio"]) == 1.1
+    bars = pd.DataFrame(
+        {
+            "date": [date(2024, 1, 15), date(2024, 1, 16)],
+            "symbol": ["600000.SH", "600000.SH"],
+            "open": [10.0, 10.0],
+            "high": [10.0, 10.0],
+            "low": [10.0, 10.0],
+            "close": [10.0, 10.0],
+            "volume": [1000.0, 1000.0],
+            "amount": [10000.0, 10000.0],
+            "adj_factor": [1.0, 1.0],
+            "limit_up": [11.0, 11.0],
+            "limit_down": [9.0, 9.0],
+            "is_suspended": [False, False],
+            "split_ratio": [1.0, 1.0],
+        }
+    )
+    applied = apply_split_ratios(bars, splits)
+    assert float(applied.iloc[0]["split_ratio"]) == 1.1
+    assert float(applied.iloc[1]["split_ratio"]) == 1.0
+
+    cons = map_index_constituents_with_in_dates(
+        pd.DataFrame({"品种代码": ["600000"], "品种名称": ["浦发"], "纳入日期": ["2005-04-08"]}),
+        "000300.SH",
+        date(2024, 6, 1),
+    )
+    assert cons.iloc[0]["symbol"] == "600000.SH"
+    assert cons.iloc[0]["in_date"] == date(2005, 4, 8)
+    assert pit_symbols(cons, "000300.SH", date(2005, 4, 7)) == set()
+    assert pit_symbols(cons, "000300.SH", date(2005, 4, 8)) == {"600000.SH"}
+
+
+def test_store_extend_is_incremental(tmp_path):
+    bundle = build_fixture_bundle()
+    store = DataStore(tmp_path / "store")
+    calendar = [date.fromisoformat(item) for item in bundle["calendar"]["trade_date"]]
+    dataset = store.ingest(
+        name="real-test",
+        source="akshare",
+        bars=bundle["bars"],
+        symbols=bundle["symbols"],
+        calendar=calendar,
+        constituents=bundle["constituents"],
+        fundamentals=bundle["fundamentals"],
+        content_hash="incremental-base",
+    )
+    cov = store.coverage(dataset.id)
+    assert cov["n_bars"] == len(bundle["bars"])
+    # append duplicate bars should not explode row count after dedupe
+    extended = store.extend(dataset.id, bars=bundle["bars"].iloc[:10].copy(), calendar=calendar[:5])
+    assert len(extended.bars) == len(bundle["bars"])
+    from datetime import timedelta
+
+    covered_start = date.fromisoformat(cov["start"])
+    covered_end = date.fromisoformat(cov["end"])
+    miss = store.missing_range(dataset.id, covered_start, covered_end)
+    assert miss == (None, None)
+    miss2 = store.missing_range(dataset.id, covered_start, covered_end + timedelta(days=10))
+    assert miss2[0] == covered_end + timedelta(days=1)
+    store.close()

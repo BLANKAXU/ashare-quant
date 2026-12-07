@@ -128,13 +128,14 @@ def render_report(
         qlib_text = ", ".join(f"{key}={value}" for key, value in qlib_risk.items())
     return f"""# A 股研究回测报告
 
-本报告由研究回测生成，**不构成投资建议，不承诺收益**。策略 `{config.strategy_name}` 只是说明性多因子例子，夹具行情是合成数据。
+本报告由研究回测生成，**不构成投资建议，不承诺收益**。策略 `{config.strategy_name}` 只是说明性多因子例子。真实行情回测也不是历史业绩承诺；夹具行情则是合成数据。
 
 ## 实验
 
 - 运行编号: {meta.get("run_id")}
 - 数据版本: {meta.get("dataset_name")} ({meta.get("dataset_source")})
 - 数据哈希: `{meta.get("dataset_hash")}`
+- 数据说明: {meta.get("dataset_note") or ("合成夹具" if meta.get("dataset_source") == "fixture" else "见入库备注")}
 - 代码版本: {meta.get("code_version")}
 - Git: {meta.get("git_commit")}
 - 随机种子: {config.seed}

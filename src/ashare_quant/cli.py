@@ -1,18 +1,29 @@
-"""命令行：生成夹具、离线演示、AKShare 入库。"""
+"""命令行：生成夹具、离线演示、真实行情入库、本地回测。"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import time
 from datetime import date
 
 from ashare_quant.config import BacktestConfig, FeeConfig
-from ashare_quant.data.providers import AkshareProvider
+from ashare_quant.data.providers import AkshareProvider, to_exchange_symbol
 from ashare_quant.data.store import DataStore
-from ashare_quant.experiment import run_demo
+from ashare_quant.experiment import run_demo, run_from_dataset
 from ashare_quant.models import as_date
 from ashare_quant.paths import fixture_dir, runs_dir, store_dir
 from ashare_quant.sample_data import write_fixture_bundle
+
+
+DATA_LIMITATIONS_NOTE = (
+    "研究抓取，非商业授权。"
+    "成分保留当前样本纳入日期，缺已调出股票（幸存者偏差）；"
+    "无时点 ST 表；"
+    "退市后按最后收盘价冻结可能低估损失；"
+    "公司行为来自公开分红送转表，缺表时 split_ratio=1；"
+    "交易日历来自新浪。"
+)
 
 
 def _build_config(args: argparse.Namespace) -> BacktestConfig:
@@ -34,13 +45,13 @@ def _build_config(args: argparse.Namespace) -> BacktestConfig:
         seed=args.seed,
         index_code=args.index_code,
         fundamental_lag_sessions=args.fundamental_lag,
-        start=as_date(args.start) if args.start else None,
-        end=as_date(args.end) if args.end else None,
+        start=as_date(args.start) if getattr(args, "start", "") else None,
+        end=as_date(args.end) if getattr(args, "end", "") else None,
         fees=fees,
     )
 
 
-def _add_backtest_args(parser: argparse.ArgumentParser) -> None:
+def _add_backtest_args(parser: argparse.ArgumentParser, *, with_window: bool = True) -> None:
     parser.add_argument("--cash", type=float, default=1_000_000)
     parser.add_argument("--top-n", type=int, default=5)
     parser.add_argument("--gross", type=float, default=0.95)
@@ -52,12 +63,37 @@ def _add_backtest_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--index-code", default="000300.SH")
     parser.add_argument("--fundamental-lag", type=int, default=60)
-    parser.add_argument("--start", default="")
-    parser.add_argument("--end", default="")
+    if with_window:
+        parser.add_argument("--start", default="")
+        parser.add_argument("--end", default="")
     parser.add_argument("--commission-rate", type=float, default=0.00025)
     parser.add_argument("--commission-min", type=float, default=5.0)
     parser.add_argument("--stamp-tax-rate", type=float, default=0.0005)
     parser.add_argument("--transfer-fee-rate", type=float, default=0.00001)
+
+
+def _resolve_symbols(args: argparse.Namespace, provider: AkshareProvider) -> list[str]:
+    symbols = [item.strip() for item in (args.symbols or "").split(",") if item.strip()]
+    if args.universe == "hs300":
+        raw = provider.client.index_constituents("000300.SH")
+        from ashare_quant.data.providers import map_index_constituents_with_in_dates, map_constituent_snapshot, _pick
+
+        if _pick(raw, "纳入日期", "in_date") is not None:
+            cons = map_index_constituents_with_in_dates(raw, "000300.SH", as_date(args.end) or date.today())
+        else:
+            cons = map_constituent_snapshot(raw, "000300.SH", as_date(args.end) or date.today())
+        symbols.extend(str(item) for item in cons["symbol"].tolist())
+    if args.etfs:
+        symbols.extend(item.strip() for item in args.etfs.split(",") if item.strip())
+    # normalize + dedupe
+    normalized = []
+    seen = set()
+    for symbol in symbols:
+        item = to_exchange_symbol(symbol)
+        if item not in seen:
+            seen.add(item)
+            normalized.append(item)
+    return normalized
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -70,13 +106,24 @@ def main(argv: list[str] | None = None) -> None:
     demo = sub.add_parser("demo", help="用夹具跑通选股、回测和报告")
     _add_backtest_args(demo)
 
-    ingest = sub.add_parser("ingest", help="把夹具或 AKShare 行情写入本地库")
+    ingest = sub.add_parser("ingest", help="把夹具或真实行情写入本地库（研究只读本地）")
     ingest.add_argument("--source", choices=["fixture", "akshare"], required=True)
     ingest.add_argument("--symbols", default="", help="逗号分隔，例如 000001.SZ,510300.SH")
+    ingest.add_argument("--universe", default="", choices=["", "hs300"], help="自动加入沪深300当前成分")
+    ingest.add_argument("--etfs", default="510300.SH,510500.SH,159915.SZ", help="额外 ETF，逗号分隔")
     ingest.add_argument("--start", default="2024-01-01")
-    ingest.add_argument("--end", default="2024-03-29")
-    ingest.add_argument("--index-code", default="")
+    ingest.add_argument("--end", default="2024-06-28")
+    ingest.add_argument("--index-code", default="000300.SH")
     ingest.add_argument("--no-fundamentals", action="store_true")
+    ingest.add_argument("--no-splits", action="store_true", help="跳过分红送转表，加快抓取；split_ratio 默认为 1")
+    ingest.add_argument("--append-dataset-id", type=int, default=0, help="增量合并到已有数据集，只补缺失区间")
+    ingest.add_argument("--name", default="", help="新数据集名称")
+
+    datasets = sub.add_parser("datasets", help="列出本地已入库数据集")
+
+    backtest = sub.add_parser("backtest", help="只读本地数据集做选股回测，不访问网络")
+    backtest.add_argument("--dataset-id", type=int, required=True)
+    _add_backtest_args(backtest)
 
     args = parser.parse_args(argv)
     if args.command == "build-fixtures":
@@ -99,6 +146,44 @@ def main(argv: list[str] | None = None) -> None:
         print(f"数据哈希: {outcome['meta']['dataset_hash']}")
         print(f"种子: {outcome['meta']['seed']}")
         return
+    if args.command == "datasets":
+        store = DataStore(store_dir())
+        try:
+            rows = []
+            for item in store.list_datasets():
+                cov = store.coverage(int(item["id"]))
+                rows.append({**item, **{k: cov[k] for k in ("n_symbols", "n_bars", "start", "end")}})
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        finally:
+            store.close()
+        return
+    if args.command == "backtest":
+        config = _build_config(args)
+        outcome = run_from_dataset(args.dataset_id, config, store_root=store_dir(), run_root=runs_dir())
+        metrics = outcome["metrics"]
+        print("本地数据集回测完成。真实行情结果不是收益承诺，不构成投资建议。")
+        print(f"报告: {outcome['run_dir'] / 'report.md'}")
+        print(
+            "累计收益 {total:.2%}，最大回撤 {dd:.2%}，费用 {cost:.2f} 元，成交 {fills} 笔。".format(
+                total=metrics["total_return"],
+                dd=metrics["max_drawdown"],
+                cost=metrics["total_cost"],
+                fills=metrics["n_fills"],
+            )
+        )
+        print(
+            json.dumps(
+                {
+                    "dataset_id": outcome["meta"]["dataset_id"],
+                    "dataset_source": outcome["meta"]["dataset_source"],
+                    "start": outcome["meta"]["start"],
+                    "end": outcome["meta"]["end"],
+                    "run_dir": str(outcome["run_dir"]),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
     if args.command == "ingest":
         store = DataStore(store_dir())
         try:
@@ -106,39 +191,126 @@ def main(argv: list[str] | None = None) -> None:
                 from ashare_quant.experiment import prepare_dataset
 
                 dataset = prepare_dataset(store)
-            else:
-                symbols = [item.strip() for item in args.symbols.split(",") if item.strip()]
-                if not symbols:
-                    raise SystemExit("AKShare 入库需要 --symbols")
-                provider = AkshareProvider()
+                print(json.dumps({"dataset_id": dataset.id, "hash": dataset.content_hash, "source": dataset.source}, ensure_ascii=False))
+                return
+
+            provider = AkshareProvider()
+            start = as_date(args.start) or date(2024, 1, 1)
+            end = as_date(args.end) or date(2024, 6, 28)
+            append_id = int(args.append_dataset_id or 0)
+            symbols = _resolve_symbols(args, provider)
+            if not symbols:
+                raise SystemExit("AKShare 入库需要 --symbols 或 --universe")
+            fetch_start, fetch_end = start, end
+            if append_id:
+                existing = store.load(append_id)
+                have = set(existing.symbols["symbol"].astype(str))
+                requested = set(symbols)
+                new_symbols = sorted(requested - have)
+                miss_start, miss_end = store.missing_range(append_id, start, end)
+                if miss_start is None and not new_symbols and requested.issubset(have):
+                    cov = store.coverage(append_id)
+                    print(
+                        json.dumps(
+                            {
+                                "dataset_id": append_id,
+                                "status": "already_covered",
+                                "coverage": cov,
+                                "message": "本地已覆盖请求区间与证券，未访问网络",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return
+                if miss_start is None:
+                    fetch_start, fetch_end = start, end
+                    symbols = new_symbols or sorted(requested)
+                    print(f"增量补证券 {len(symbols)} 只，区间 {fetch_start} .. {fetch_end}")
+                else:
+                    fetch_start, fetch_end = miss_start, miss_end
+                    symbols = sorted(have | requested) if (args.symbols or args.universe) else sorted(have)
+                    print(f"增量抓取日期 {fetch_start} 至 {fetch_end}，证券 {len(symbols)} 只")
+                if fetch_end < fetch_start:
+                    cov = store.coverage(append_id)
+                    print(json.dumps({"dataset_id": append_id, "status": "already_covered", "coverage": cov}, ensure_ascii=False))
+                    return
+
+            print(f"准备抓取 {len(symbols)} 只证券，{fetch_start} .. {fetch_end}")
+            t0 = time.time()
+            try:
                 bundle = provider.fetch(
                     symbols,
-                    as_date(args.start) or date(2024, 1, 1),
-                    as_date(args.end) or date(2024, 3, 29),
+                    fetch_start,
+                    fetch_end,
                     index_code=args.index_code or None,
                     with_fundamentals=not args.no_fundamentals,
+                    with_splits=not args.no_splits,
                 )
-                warnings = bundle.bars.attrs.get("warnings") or []
-                if warnings:
-                    print("部分字段跳过:")
-                    for item in warnings:
-                        print(" -", item)
-                if args.index_code:
-                    print("成分股按抓取日快照入库，不会回填历史。正式研究请自备时点成分表。")
+            except RuntimeError as exc:
+                if append_id and "交易日历" in str(exc):
+                    cov = store.coverage(append_id)
+                    print(
+                        json.dumps(
+                            {
+                                "dataset_id": append_id,
+                                "status": "already_covered",
+                                "coverage": cov,
+                                "message": f"缺口无交易日，未写入: {exc}",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return
+                raise
+            elapsed = round(time.time() - t0, 2)
+            warnings = list(bundle.bars.attrs.get("warnings") or [])
+            if warnings:
+                print("部分字段跳过/数据限制:")
+                for item in warnings:
+                    print(" -", item)
+            note = DATA_LIMITATIONS_NOTE + f" 抓取耗时 {elapsed}s。"
+            if append_id:
+                dataset = store.extend(
+                    append_id,
+                    bars=bundle.bars,
+                    symbols=bundle.symbols,
+                    calendar=bundle.calendar,
+                    constituents=bundle.constituents,
+                    fundamentals=bundle.fundamentals,
+                    note=note,
+                )
+                mode = "incremental"
+            else:
+                name = args.name or f"akshare-{args.start}-{args.end}"
                 dataset = store.ingest(
-                    name=f"akshare-{args.start}-{args.end}",
+                    name=name,
                     source="akshare",
                     bars=bundle.bars,
                     symbols=bundle.symbols,
                     calendar=bundle.calendar,
                     constituents=bundle.constituents,
                     fundamentals=bundle.fundamentals,
-                    note="AKShare 研究抓取，不是商业授权数据",
+                    note=note,
                 )
-            print(json.dumps({"dataset_id": dataset.id, "hash": dataset.content_hash, "source": dataset.source}, ensure_ascii=False))
+                mode = "full"
+            cov = store.coverage(dataset.id)
+            print(
+                json.dumps(
+                    {
+                        "dataset_id": dataset.id,
+                        "hash": dataset.content_hash,
+                        "source": dataset.source,
+                        "mode": mode,
+                        "fetch_elapsed_sec": elapsed,
+                        "coverage": cov,
+                    },
+                    ensure_ascii=False,
+                )
+            )
         finally:
             store.close()
         return
+
     raise SystemExit(f"未知命令 {args.command}")
 
 
