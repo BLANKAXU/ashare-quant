@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ashare-quant"
+version = "0.1.0"
+description = "A股日频量化研究与回测 MVP（仅研究，不连接券商）"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "ashare-quant contributors" }]
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyarrow>=14",
+    "plotly>=5.20",
+    "streamlit>=1.32",
+]
+
+[project.optional-dependencies]
+ingest = ["akshare>=1.14"]
+qlib = ["pyqlib>=0.9.6"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ashare-quant = "ashare_quant.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
