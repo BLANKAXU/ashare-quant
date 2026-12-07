@@ -1,5 +1,7 @@
 from datetime import date
 
+import pandas as pd
+
 from ashare_quant.backtest.rules import (
     compute_fees,
     corporate_action_cash,
@@ -7,8 +9,9 @@ from ashare_quant.backtest.rules import (
     try_fill,
 )
 from ashare_quant.config import FeeConfig
+from ashare_quant.data.providers import apply_limits
 from ashare_quant.factors import backward_adjusted, forward_adjusted
-from ashare_quant.models import notional
+from ashare_quant.models import limit_price, notional
 from tests.helpers import bar
 
 FEES = FeeConfig()
@@ -127,6 +130,110 @@ def test_adjustment_returns_match_and_limits_use_raw_prices():
     quote = bar(open=9, high=9.2, low=8.9, close=9.1, limit_up=11, limit_down=9, adj_factor=10 / 9)
     assert limit_block_reason(quote, "sell", quote.open) == "跌停价无法卖出"
     assert limit_block_reason(quote, "buy", quote.open) is None
+
+
+def test_missing_limit_price_does_not_fill():
+    quote = bar(limit_up=None, limit_down=None)
+    buy = try_fill(
+        side="buy",
+        quantity=100,
+        bar=quote,
+        sellable=0,
+        cash=100_000,
+        lot_size=100,
+        asset_type="stock",
+        listed=True,
+        fill_price="next_open",
+        participation_rate=1,
+        fees=FEES,
+    )
+    sell = try_fill(
+        side="sell",
+        quantity=100,
+        bar=quote,
+        sellable=100,
+        cash=0,
+        lot_size=100,
+        asset_type="stock",
+        listed=True,
+        fill_price="next_open",
+        participation_rate=1,
+        fees=FEES,
+        allow_odd_lot=True,
+    )
+    assert buy.filled_qty == 0
+    assert buy.reason == "涨跌停价缺失"
+    assert sell.filled_qty == 0
+    assert sell.reason == "涨跌停价缺失"
+
+
+def test_ex_rights_limit_uses_unadjusted_theoretical_price():
+    raw = pd.DataFrame(
+        [
+            {
+                "date": date(2023, 5, 8),
+                "symbol": "000002.SZ",
+                "open": 10,
+                "high": 10,
+                "low": 10,
+                "close": 10,
+                "volume": 1_000_000,
+                "amount": 10_000_000,
+                "adj_factor": 1.0,
+                "limit_up": None,
+                "limit_down": None,
+                "is_suspended": False,
+                "split_ratio": 1.0,
+            },
+            {
+                "date": date(2023, 5, 9),
+                "symbol": "000002.SZ",
+                "open": 10.45,
+                "high": 10.45,
+                "low": 10.45,
+                "close": 10.45,
+                "volume": 1_000_000,
+                "amount": 10_450_000,
+                "adj_factor": 10 / 9.5,
+                "limit_up": None,
+                "limit_down": None,
+                "is_suspended": False,
+                "split_ratio": 1.0,
+            },
+        ]
+    )
+    symbols = pd.DataFrame([{"symbol": "000002.SZ", "limit_pct": 0.10}])
+    limited = apply_limits(raw, symbols)
+    assert pd.isna(limited.iloc[0]["limit_up"])
+    assert float(limited.iloc[1]["limit_up"]) == limit_price(9.5, 0.10)
+    assert float(limited.iloc[1]["limit_down"]) == limit_price(9.5, -0.10)
+    ex_bar = bar(
+        date=date(2023, 5, 9),
+        symbol="000002.SZ",
+        open=10.45,
+        high=10.45,
+        low=10.45,
+        close=10.45,
+        limit_up=float(limited.iloc[1]["limit_up"]),
+        limit_down=float(limited.iloc[1]["limit_down"]),
+        adj_factor=10 / 9.5,
+        volume=1_000_000,
+    )
+    blocked = try_fill(
+        side="buy",
+        quantity=100,
+        bar=ex_bar,
+        sellable=0,
+        cash=100_000,
+        lot_size=100,
+        asset_type="stock",
+        listed=True,
+        fill_price="next_open",
+        participation_rate=1,
+        fees=FEES,
+    )
+    assert blocked.filled_qty == 0
+    assert blocked.reason == "一字涨停"
 
 
 def test_fees_stamp_only_on_stock_sells_and_minimum_commission():

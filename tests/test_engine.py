@@ -151,6 +151,29 @@ def test_friday_signal_trades_on_monday():
     assert result["fills"].iloc[0]["price"] == 10.2
 
 
+def test_duplicate_calendar_date_cannot_sell_shares_bought_that_day():
+    first = date(2023, 4, 3)
+    second = date(2023, 4, 4)
+    quotes = [
+        bar(date=first, open=10, high=10.2, low=9.8, close=10.1, limit_up=11, limit_down=9),
+        bar(date=second, open=10, high=10.2, low=9.8, close=10.1, limit_up=11, limit_down=9),
+    ]
+    result = _run(
+        quotes,
+        symbols({"symbol": "000001.SZ"}),
+        [first, second, second],
+        [
+            {"date": first, "symbol": "000001.SZ", "weight": 1.0},
+            {"date": second, "symbol": "000001.SZ", "weight": 0.0},
+        ],
+        initial_cash=100_000,
+    )
+    fills = result["fills"]
+    assert list(fills["date"]) == [second]
+    assert list(fills["side"]) == ["buy"]
+    assert list(result["nav"]["date"]) == [first, second]
+
+
 def test_checker_flags_illegal_same_day_sell():
     quote = bar()
     bad = pd.DataFrame(

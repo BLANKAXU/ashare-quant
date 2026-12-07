@@ -31,7 +31,11 @@ def composite_scores(
     constituents: pd.DataFrame,
     config: BacktestConfig,
 ) -> pd.DataFrame:
-    """只在信号日可交易、已上市且属于当时指数成分的证券上打分。"""
+    """只在信号日可交易、已上市且属于当时指数成分的证券上打分。
+
+    某个因子当天没有任何有效值时不参与打分。所有因子都没有有效值时，当天不产生信号，
+    避免把整列缺失当成可以交易的平分。
+    """
     if factors.empty:
         return pd.DataFrame(columns=["date", "symbol", "score"])
     tradable: set[tuple[date, str]] = set()
@@ -59,6 +63,9 @@ def composite_scores(
         used = False
         for name, weight in weights.items():
             if name not in scoped.columns or weight == 0:
+                continue
+            numeric = pd.to_numeric(scoped[name], errors="coerce")
+            if int(numeric.notna().sum()) < 1:
                 continue
             used = True
             standardized = cross_section_z(scoped[name]).reindex(scoped.index).fillna(0.0)

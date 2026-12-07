@@ -77,7 +77,13 @@ def run_research(
     calendar = [day for day in calendar if day is not None]
     # 长日历用于财务滞后期；真正交易只发生在有行情的交易日。
     traded = set(bars["date"])
-    window = [day for day in calendar if day in traded]
+    window: list = []
+    seen_days: set = set()
+    for day in calendar:
+        if day not in traded or day in seen_days:
+            continue
+        seen_days.add(day)
+        window.append(day)
     if config.start is not None:
         window = [day for day in window if day >= config.start]
     if config.end is not None:

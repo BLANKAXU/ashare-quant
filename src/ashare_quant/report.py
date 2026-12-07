@@ -145,7 +145,7 @@ def render_report(
 
 - 频率: 日线。信号使用截至 t 日收盘已经可知的数据，**t 日信号在下一交易日**按 `{config.fill_price}` 尝试成交。
 - T+1: 当日买入不可当日卖出。
-- 涨跌停: 一字板不成交；成交价贴在涨停价上的买单、贴在跌停价上的卖单也不假定成交。
+- 涨跌停: 一字板不成交；成交价贴在涨停价上的买单、贴在跌停价上的卖单也不假定成交。涨跌停价缺失时不成交。除权日用未复权除权参考价，不用前一未复权收盘价直接外推。
 - 停牌、退市、无量: 不成交。退市后持仓按最后收盘价冻结，不从历史股票池删除。
 - 费用: 佣金费率 {config.fees.commission_rate:.6f}，最低 {config.fees.commission_min:.2f} 元；股票卖出印花税 {config.fees.stamp_tax_rate:.6f}；过户费 {config.fees.transfer_fee_rate:.6f}。ETF 不收印花税。
 - 流动性: 单日成交不超过当日成交量的 {config.participation_rate:.0%}。

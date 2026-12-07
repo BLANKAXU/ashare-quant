@@ -15,7 +15,7 @@ def limit_block_reason(bar: Bar, side: str, reference_price: float) -> str | Non
     if side == "buy":
         limit = bar.limit_up
         if limit is None:
-            return None
+            return "涨跌停价缺失"
         limit_tick = price_ticks(limit)
         if limit_tick is None:
             return None
@@ -27,7 +27,7 @@ def limit_block_reason(bar: Bar, side: str, reference_price: float) -> str | Non
     if side == "sell":
         limit = bar.limit_down
         if limit is None:
-            return None
+            return "涨跌停价缺失"
         limit_tick = price_ticks(limit)
         if limit_tick is None:
             return None

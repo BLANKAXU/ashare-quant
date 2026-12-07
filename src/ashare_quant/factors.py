@@ -9,19 +9,42 @@ import pandas as pd
 from ashare_quant.models import as_date, normalize_bars
 
 
+def disclosure_deadline(report_period: date) -> date | None:
+    """标准报告期的法定披露截止日。年报、一季报为 4 月 30 日，半年报为 8 月 31 日，三季报为 10 月 31 日。"""
+    if report_period.month == 12 and report_period.day == 31:
+        return date(report_period.year + 1, 4, 30)
+    if report_period.month == 3 and report_period.day == 31:
+        return date(report_period.year, 4, 30)
+    if report_period.month == 6 and report_period.day == 30:
+        return date(report_period.year, 8, 31)
+    if report_period.month == 9 and report_period.day == 30:
+        return date(report_period.year, 10, 31)
+    return None
+
+
 def information_date(
     report_period: date,
     announce_date: date | None,
     calendar: list[date],
     lag_sessions: int,
 ) -> date | None:
-    """有公告日就用公告日；否则从报告期结束后的第 lag 个交易日才可用。"""
+    """有公告日就用公告日。
+
+    没有公告日时，不早于报告期结束后的第 lag 个交易日。标准季末还要晚于法定披露截止日，
+    因为截止日当天的公告可能在收盘之后。日历没有覆盖到这个日期时，这份财报不可用。
+    """
+    ordered = sorted({day for day in calendar if isinstance(day, date)})
     if announce_date is not None and announce_date >= report_period:
         return announce_date
-    future = [day for day in calendar if day > report_period]
-    if len(future) < lag_sessions:
+    future = [day for day in ordered if day > report_period]
+    lag_date = future[lag_sessions - 1] if len(future) >= lag_sessions else None
+    deadline = disclosure_deadline(report_period)
+    if deadline is None:
+        return lag_date
+    after_deadline = [day for day in ordered if day > deadline]
+    if not after_deadline:
         return None
-    return future[lag_sessions - 1]
+    return max(lag_date or after_deadline[0], after_deadline[0])
 
 
 def _hfq_close(bars: pd.DataFrame) -> pd.DataFrame:

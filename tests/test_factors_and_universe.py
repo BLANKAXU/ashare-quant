@@ -5,6 +5,7 @@ import pandas as pd
 from ashare_quant.config import BacktestConfig
 from ashare_quant.factors import compute_factors, information_date, price_volume_factors
 from ashare_quant.portfolio import composite_scores
+from ashare_quant.sample_data import HOLIDAYS, trading_days
 from ashare_quant.universe import pit_symbols
 from tests.helpers import bar, frame_from_bars, symbols
 
@@ -70,6 +71,47 @@ def test_fundamental_uses_announce_date_or_conservative_lag():
     assert pd.isna(early)
     assert mid == 9 / 10
     assert late == 8 / 10
+
+
+def test_missing_announce_waits_until_after_statutory_deadline():
+    calendar = trading_days(date(2022, 12, 1), date(2023, 5, 31), HOLIDAYS)
+    duplicated = calendar[:30] + calendar
+    released = information_date(date(2022, 12, 31), None, calendar, 60)
+    assert released == date(2023, 5, 4)
+    assert information_date(date(2022, 12, 31), None, duplicated, 60) == released
+    assert information_date(date(2022, 12, 31), None, calendar, 2) == date(2023, 5, 4)
+    assert information_date(date(2022, 12, 31), date(2023, 3, 20), calendar, 60) == date(2023, 3, 20)
+    short = [day for day in calendar if day <= date(2023, 3, 31)]
+    assert information_date(date(2022, 12, 31), None, short, 2) is None
+    assert information_date(date(2023, 3, 31), None, calendar, 2) == date(2023, 5, 4)
+    half = trading_days(date(2023, 6, 30), date(2023, 9, 5))
+    assert information_date(date(2023, 6, 30), None, half, 2) == date(2023, 9, 1)
+    third = trading_days(date(2023, 9, 30), date(2023, 11, 3))
+    assert information_date(date(2023, 9, 30), None, third, 2) == date(2023, 11, 1)
+
+
+def test_no_scores_when_no_factor_has_cross_sectional_information():
+    day = date(2023, 3, 1)
+    quotes = [
+        bar(date=day, symbol="000001.SZ", open=10, high=10, low=10, close=10),
+        bar(date=day, symbol="000002.SZ", open=10, high=10, low=10, close=10),
+    ]
+    factors = pd.DataFrame(
+        [
+            {"date": day, "symbol": "000001.SZ", "momentum_20": pd.NA, "book_to_price": pd.NA},
+            {"date": day, "symbol": "000002.SZ", "momentum_20": pd.NA, "book_to_price": pd.NA},
+        ]
+    )
+    names = symbols({"symbol": "000001.SZ"}, {"symbol": "000002.SZ"})
+    constituents = pd.DataFrame(
+        [
+            {"index_code": "000300.SH", "symbol": "000001.SZ", "in_date": "2020-01-01", "out_date": ""},
+            {"index_code": "000300.SH", "symbol": "000002.SZ", "in_date": "2020-01-01", "out_date": ""},
+        ]
+    )
+    config = BacktestConfig(factor_weights={"momentum_20": 1.0, "book_to_price": 0.1})
+    scores = composite_scores(factors, frame_from_bars(quotes), names, constituents, config)
+    assert scores.empty
 
 
 def test_scores_drop_suspended_names():

@@ -41,7 +41,13 @@ def run_backtest(
 ) -> dict[str, pd.DataFrame]:
     lookup = bars_from_frame(bars)
     meta = symbol_meta(symbols)
-    sessions = [day for day in calendar if isinstance(day, date)]
+    sessions: list[date] = []
+    seen_sessions: set[date] = set()
+    for day in calendar:
+        if not isinstance(day, date) or day in seen_sessions:
+            continue
+        seen_sessions.add(day)
+        sessions.append(day)
     if config.start is not None:
         sessions = [day for day in sessions if day >= config.start]
     if config.end is not None:

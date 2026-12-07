@@ -10,7 +10,7 @@ from typing import Protocol
 import numpy as np
 import pandas as pd
 
-from ashare_quant.models import BAR_COLUMNS, as_date, limit_price
+from ashare_quant.models import BAR_COLUMNS, as_date, limit_price, round_tick
 from ashare_quant.paths import fixture_dir
 
 
@@ -224,21 +224,38 @@ def apply_limits(bars: pd.DataFrame, symbols: pd.DataFrame) -> pd.DataFrame:
         group = group.sort_values("date").copy()
         pct = limit_map.get(str(symbol))
         prev_close = None
+        prev_factor = None
         ups = []
         downs = []
         for record in group.to_dict("records"):
-            if pct is None or prev_close is None or bool(record["is_suspended"]):
+            suspended = bool(record["is_suspended"])
+            factor = _positive_factor(record.get("adj_factor"))
+            if pct is None or prev_close is None or suspended:
                 ups.append(record.get("limit_up"))
                 downs.append(record.get("limit_down"))
             else:
-                ups.append(limit_price(float(prev_close), pct))
-                downs.append(limit_price(float(prev_close), -pct))
-            if not bool(record["is_suspended"]) and float(record["close"]) > 0:
+                reference = prev_close
+                if prev_factor and abs(factor - prev_factor) / prev_factor > 1e-8:
+                    reference = round_tick(prev_close * prev_factor / factor)
+                ups.append(limit_price(float(reference), pct))
+                downs.append(limit_price(float(reference), -pct))
+            if not suspended and float(record["close"]) > 0:
                 prev_close = float(record["close"])
+                prev_factor = factor
         group["limit_up"] = ups
         group["limit_down"] = downs
         frames.append(group)
     return pd.concat(frames, ignore_index=True) if frames else bars
+
+
+def _positive_factor(value) -> float:
+    try:
+        factor = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if factor != factor or factor <= 0:
+        return 1.0
+    return factor
 
 
 def _isna(value) -> bool:
