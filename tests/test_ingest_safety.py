@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from ashare_quant.cli import _resolve_symbols, build_parser, main
+from ashare_quant.cli import _resolve_symbols, build_parser, main, resolve_ingest_index_code
+from ashare_quant.data.providers import AkshareProvider, FixtureBundle
 from ashare_quant.data.store import DataStore
 from ashare_quant.sample_data import build_fixture_bundle
 
@@ -204,3 +205,127 @@ def test_cli_symbols_only_would_not_expand_with_default_etfs(tmp_path, monkeypat
     again = store2.load(dataset.id)
     assert set(again.symbols["symbol"].astype(str)) == {"000001.SZ"}
     store2.close()
+
+
+def test_resolve_ingest_index_code_single_symbol_stays_empty():
+    assert resolve_ingest_index_code("", "") is None
+    assert resolve_ingest_index_code(None, "") is None
+    assert resolve_ingest_index_code("   ", None) is None
+    assert resolve_ingest_index_code("", "hs300") == "000300.SH"
+    assert resolve_ingest_index_code("000905.SH", "") == "000905.SH"
+    assert resolve_ingest_index_code(" 000300.SH ", "hs300") == "000300.SH"
+
+
+class _HistClient:
+    """不访问网络。index_constituents 被调用时记下来，默认可以返回一张很小的成分表。"""
+
+    def __init__(self):
+        self.constituent_calls: list[str] = []
+        self.adjusts: list[str] = []
+
+    def index_constituents(self, index_code: str) -> pd.DataFrame:
+        self.constituent_calls.append(index_code)
+        return pd.DataFrame({"成分券代码": ["600000"], "交易所": ["上海证券交易所"]})
+
+    def trade_calendar(self) -> pd.DataFrame:
+        return pd.DataFrame({"trade_date": ["2024-01-02", "2024-01-03"]})
+
+    def stock_hist(self, code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
+        self.adjusts.append(adjust)
+        if adjust in {"hfq", "qfq"}:
+            return pd.DataFrame()
+        return pd.DataFrame(
+            {
+                "日期": ["2024-01-02", "2024-01-03"],
+                "开盘": [10.0, 10.2],
+                "收盘": [10.1, 10.3],
+                "最高": [10.4, 10.5],
+                "最低": [9.9, 10.0],
+                "成交量": [10000, 11000],
+                "成交额": [101000.0, 113300.0],
+            }
+        )
+
+    def finance(self, symbol: str) -> pd.DataFrame:
+        raise AssertionError("单票行情测试不应拉财务")
+
+    def dividend_splits(self, symbol: str) -> pd.DataFrame:
+        raise AssertionError("单票行情测试不应拉公司行为")
+
+
+def _fetch_one(client: _HistClient, index_code):
+    provider = AkshareProvider(client=client)
+    return provider.fetch(
+        ["000001.SZ"],
+        date(2024, 1, 2),
+        date(2024, 1, 3),
+        index_code=index_code,
+        with_fundamentals=False,
+        with_splits=False,
+        progress=False,
+    )
+
+
+def test_provider_single_symbol_does_not_snapshot_constituents():
+    for index_code in (None, "", "   "):
+        client = _HistClient()
+        bundle = _fetch_one(client, index_code)
+        assert client.constituent_calls == []
+        assert bundle.constituents.empty
+        assert client.adjusts[0] == ""
+
+
+def test_provider_explicit_index_code_still_snapshots():
+    client = _HistClient()
+    bundle = _fetch_one(client, "000905.SH")
+    assert client.constituent_calls == ["000905.SH"]
+    assert set(bundle.constituents["index_code"].astype(str)) == {"000905.SH"}
+    assert "600000.SH" in set(bundle.constituents["symbol"].astype(str))
+
+
+def test_cli_single_symbol_ingest_stores_no_constituents(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ASHARE_QUANT_HOME", str(tmp_path))
+    seen: dict = {}
+    data = _single_symbol_bundle("000001.SZ")
+
+    class FakeProvider:
+        def fetch(self, symbols, start, end, index_code=None, **kwargs):
+            seen["index_code"] = index_code
+            seen["symbols"] = list(symbols)
+            bars = data["bars"].copy()
+            bars.attrs["warnings"] = []
+            return FixtureBundle(
+                bars=bars,
+                symbols=data["symbols"],
+                calendar=data["calendar"],
+                constituents=data["constituents"],
+                fundamentals=data["fundamentals"],
+            )
+
+    monkeypatch.setattr("ashare_quant.cli.AkshareProvider", lambda: FakeProvider())
+    main(
+        [
+            "ingest",
+            "--source",
+            "akshare",
+            "--symbols",
+            "000001.SZ",
+            "--start",
+            "2024-01-02",
+            "--end",
+            "2024-01-03",
+            "--no-fundamentals",
+            "--no-splits",
+            "--name",
+            "single-no-index",
+        ]
+    )
+    assert seen["index_code"] is None
+    assert seen["symbols"] == ["000001.SZ"]
+    assert "000300" not in capsys.readouterr().out
+
+    store = DataStore(tmp_path / "data" / "store")
+    loaded = store.load(int(store.list_datasets()[-1]["id"]))
+    assert loaded.constituents.empty
+    assert set(loaded.symbols["symbol"].astype(str)) == {"000001.SZ"}
+    store.close()

@@ -518,6 +518,9 @@ class AkshareProvider:
         progress: bool = True,
     ) -> FixtureBundle:
         fetch_date = fetch_date or end
+        # 空字符串和纯空白都不是指数代码，单票入库不会在这里补沪深300成分。
+        index_code = str(index_code).strip() if index_code is not None else ""
+        index_code = index_code or None
         calendar_raw = self.client.trade_calendar()
         date_col = "trade_date" if "trade_date" in calendar_raw.columns else calendar_raw.columns[0]
         calendar = [
@@ -589,6 +592,7 @@ class AkshareProvider:
         bars = apply_limits(bars[BAR_COLUMNS], symbol_frame)
         bars = densify_bars(bars, calendar, symbol_frame)
         constituents = pd.DataFrame(columns=["index_code", "symbol", "in_date", "out_date"])
+        # 只有调用方显式给了指数代码才拉成分。单票路径不会在这里补 000300.SH。
         if index_code:
             raw_cons = self.client.index_constituents(index_code)
             if _pick(raw_cons, "纳入日期", "in_date") is not None:
