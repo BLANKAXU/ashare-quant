@@ -59,7 +59,8 @@ class _FakeAk:
 
 def _client(monkeypatch, fake: _FakeAk) -> AkshareClient:
     monkeypatch.setattr("ashare_quant.data.providers._ak", lambda: fake)
-    return AkshareClient()
+    # 重试打开，但不真正 sleep，也不做 QPS 等待。可重试错误会打满 3 次再降级。
+    return AkshareClient(qps={"sina": 0, "tx": 0, "em": 0}, max_attempts=3, sleep=lambda _delay: None)
 
 
 def test_limitations_note_mentions_tencent_fallback():
@@ -76,7 +77,7 @@ def test_sina_outage_uses_tencent_and_scales_lot_and_wanyuan(monkeypatch):
         em=AssertionError("东财不应被调用"),
     )
     frame = _client(monkeypatch, fake).stock_hist("000001.SZ", "20240102", "20240102", "")
-    assert fake.calls == ["sina", "tx"]
+    assert fake.calls == ["sina", "sina", "sina", "tx"]
     assert fake.tx_symbols == ["sz000001"]
     assert frame.attrs["hist_source"] == "tx"
     mapped = map_ohlcv(frame)
@@ -93,7 +94,7 @@ def test_tencent_already_in_shares_and_yuan_is_not_scaled_again(monkeypatch):
         em=AssertionError("东财不应被调用"),
     )
     frame = _client(monkeypatch, fake).stock_hist("688286.SH", "20240102", "20240102", "")
-    assert fake.calls == ["sina", "tx"]
+    assert fake.calls == ["sina", "sina", "sina", "tx"]
     assert fake.tx_symbols == ["sh688286"]
     mapped = map_ohlcv(frame)
     assert float(mapped["volume"].iloc[0]) == 100_000
@@ -121,6 +122,7 @@ def test_tencent_star_share_with_wanyuan_scales_amount_only(monkeypatch):
         em=AssertionError("东财不应被调用"),
     )
     frame = _client(monkeypatch, fake).stock_hist("688286.SH", "20240102", "20240102", "")
+    assert fake.calls == ["sina", "tx"]
     mapped = map_ohlcv(frame)
     assert float(mapped["volume"].iloc[0]) == 100_000
     assert float(mapped["amount"].iloc[0]) == 1_000_000
@@ -173,7 +175,7 @@ def test_unrecognized_tencent_units_fall_through_to_eastmoney(monkeypatch):
         em=em,
     )
     frame = _client(monkeypatch, fake).stock_hist("000001.SZ", "20240102", "20240102", "")
-    assert fake.calls == ["sina", "tx", "em"]
+    assert fake.calls == ["sina", "sina", "sina", "tx", "em"]
     assert frame.attrs["hist_source"] == "em"
     assert float(frame["收盘"].iloc[0]) == 12.0
     mapped = map_ohlcv(frame)
@@ -219,7 +221,7 @@ def test_all_sources_fail_names_each_source(monkeypatch):
     text = str(caught.value)
     assert "tx" in text
     assert "em" in text
-    assert fake.calls == ["sina", "tx", "em"]
+    assert fake.calls == ["sina", "sina", "sina", "tx", "tx", "tx", "em"]
 
 
 def test_provider_records_non_sina_hist_source():

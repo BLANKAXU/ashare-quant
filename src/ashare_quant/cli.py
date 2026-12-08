@@ -8,7 +8,13 @@ import time
 from datetime import date
 
 from ashare_quant.config import BacktestConfig, FeeConfig
-from ashare_quant.data.providers import A_SHARE_UNIVERSE_NOTE, ST_SNAPSHOT_NOTE, AkshareProvider, to_exchange_symbol
+from ashare_quant.data.providers import (
+    A_SHARE_UNIVERSE_NOTE,
+    ST_SNAPSHOT_NOTE,
+    AkshareClient,
+    AkshareProvider,
+    to_exchange_symbol,
+)
 from ashare_quant.data.store import DataStore
 from ashare_quant.experiment import run_demo, run_from_dataset
 from ashare_quant.models import as_date
@@ -40,6 +46,8 @@ DATA_LIMITATIONS_NOTE = (
     "交易日历来自新浪。"
     "股票日线按新浪、腾讯、东财依次尝试；空表、缺列、收盘无效或腾讯成交量单位无法识别时不用该源。"
     "腾讯未复权「手」×100 为股、「万元」×10000 为元，已经是股和元的不再乘；后复权不再按收盘判断单位。"
+    "并行时新浪、腾讯、东财各自限速；429、空表和瞬时网络错误在同一源最多尝试 3 次（含第一次）后再降级。"
+    "风险警示板只在开始时请求一次，不进并行池。"
 )
 
 
@@ -121,6 +129,30 @@ def _resolve_symbols(args: argparse.Namespace, provider: AkshareProvider) -> lis
     return normalized
 
 
+def ingest_qps_overrides(args: argparse.Namespace) -> dict[str, float]:
+    """CLI 上显式写出的每源 QPS。没写的源继续用客户端默认值。"""
+    overrides: dict[str, float] = {}
+    for source, attr, flag in (
+        ("sina", "sina_qps", "--sina-qps"),
+        ("tx", "tx_qps", "--tx-qps"),
+        ("em", "em_qps", "--em-qps"),
+    ):
+        value = getattr(args, attr, None)
+        if value is None:
+            continue
+        if float(value) <= 0:
+            raise SystemExit(f"{flag} 必须大于 0")
+        overrides[source] = float(value)
+    return overrides
+
+
+def apply_ingest_throttle(provider: AkshareProvider, args: argparse.Namespace) -> None:
+    overrides = ingest_qps_overrides(args)
+    client = getattr(provider, "client", None)
+    if overrides and isinstance(client, AkshareClient):
+        client.apply_qps(overrides)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建 CLI 参数解析器（供 main 与单测共用）。"""
     parser = argparse.ArgumentParser(description="A股日频量化研究。仅回测，不下单。")
@@ -167,6 +199,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="即使给了 --append-dataset-id 也写入新 dataset id（保留原数据集不改 hash）",
     )
     ingest.add_argument("--name", default="", help="新数据集名称")
+    ingest.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="并行抓取线程数。默认 1，与原先逐票串行一致",
+    )
+    ingest.add_argument("--sina-qps", type=float, default=None, help="新浪日线限速，默认约 10 次/秒")
+    ingest.add_argument("--tx-qps", type=float, default=None, help="腾讯日线限速，默认约 10 次/秒")
+    ingest.add_argument("--em-qps", type=float, default=None, help="东财日线限速，默认约 8 次/秒。不作用于 ST 风险警示板")
 
     datasets = sub.add_parser("datasets", help="列出本地已入库数据集")
 
@@ -250,6 +291,10 @@ def main(argv: list[str] | None = None) -> None:
                 return
 
             provider = AkshareProvider()
+            apply_ingest_throttle(provider, args)
+            workers = int(args.workers)
+            if workers < 1:
+                raise SystemExit("--workers 必须 >= 1")
             start = as_date(args.start) or date(2024, 1, 1)
             end = as_date(args.end) or date(2024, 6, 28)
             append_id = int(args.append_dataset_id or 0)
@@ -297,6 +342,12 @@ def main(argv: list[str] | None = None) -> None:
 
             print(f"准备抓取 {len(symbols)} 只证券，{fetch_start} .. {fetch_end}")
             print("股票日线：新浪 → 腾讯 → 东财。单位识别不了的腾讯结果会跳过，不写入库。")
+            if workers > 1:
+                print(
+                    f"并行线程 {workers}。新浪/腾讯/东财各自限速；"
+                    "同一源对一次日线请求最多尝试 3 次（含第一次），然后仍按新浪→腾讯→东财降级。"
+                    "风险警示板只在开始时请求一次。"
+                )
             if args.universe == "all":
                 print(A_SHARE_UNIVERSE_NOTE)
             print(ST_SNAPSHOT_NOTE)
@@ -310,6 +361,7 @@ def main(argv: list[str] | None = None) -> None:
                     with_fundamentals=not args.no_fundamentals,
                     with_splits=not args.no_splits,
                     name_map=name_map,
+                    workers=workers,
                 )
             except RuntimeError as exc:
                 if append_id and "交易日历" in str(exc):
