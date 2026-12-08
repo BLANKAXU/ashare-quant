@@ -253,8 +253,8 @@ class _HistClient:
         raise AssertionError("单票行情测试不应拉公司行为")
 
     def st_list(self) -> pd.DataFrame:
-        """这组测试不覆盖 ST。空表是显式快照，不是把 is_st 写死成 0。"""
-        return pd.DataFrame(columns=["代码", "名称"])
+        """默认入库路径不应再调用；保留仅防旧夹具误触。"""
+        raise AssertionError("默认入库路径不应再调用 st_list")
 
 
 def _fetch_one(client: _HistClient, index_code):
@@ -267,6 +267,7 @@ def _fetch_one(client: _HistClient, index_code):
         with_fundamentals=False,
         with_splits=False,
         progress=False,
+        name_map={"000001.SZ": "平安银行"},
     )
 
 
