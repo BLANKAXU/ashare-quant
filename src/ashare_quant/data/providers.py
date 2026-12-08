@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -11,6 +14,12 @@ import numpy as np
 import pandas as pd
 
 from ashare_quant.data.hist_sources import fetch_daily_hist
+from ashare_quant.data.throttle import (
+    SourceRateLimiter,
+    call_with_limit,
+    default_max_attempts,
+    default_source_qps,
+)
 from ashare_quant.models import BAR_COLUMNS, as_date, limit_price, round_tick
 from ashare_quant.paths import fixture_dir
 from ashare_quant.universe import is_beijing_symbol
@@ -467,19 +476,87 @@ def apply_split_ratios(bars: pd.DataFrame, splits: pd.DataFrame) -> pd.DataFrame
 
 
 class AkshareClient:
-    """优先走新浪/腾讯日线，避开东方财富 push2 限流；财务与部分字段仍可能走东财。"""
+    """优先走新浪/腾讯日线，避开东方财富 push2 限流；财务与部分字段仍可能走东财。
+
+    日线三个源各自限速。429、空表和瞬时网络错误在同一源最多试几次，
+    仍失败才交给下一源。``st_list`` 不进这套重试，避免打风险警示板。
+    """
+
+    def __init__(
+        self,
+        *,
+        qps: dict[str, float] | None = None,
+        max_attempts: int | None = None,
+        limiter: SourceRateLimiter | None = None,
+        sleep=None,
+        backoff_base: float = 0.5,
+        backoff_cap: float = 8.0,
+    ):
+        self._sleep = sleep or time.sleep
+        self._backoff_base = float(backoff_base)
+        self._backoff_cap = float(backoff_cap)
+        self.max_attempts = default_max_attempts() if max_attempts is None else max(1, int(max_attempts))
+        if limiter is None:
+            merged = default_source_qps()
+            if qps:
+                merged.update({str(key): float(value) for key, value in qps.items()})
+            self.limiter = SourceRateLimiter(qps=merged, sleep=self._sleep)
+        else:
+            self.limiter = limiter
+            if qps:
+                self.limiter.set_qps({str(key): float(value) for key, value in qps.items()})
+
+    def apply_qps(self, qps: dict[str, float]) -> None:
+        self.limiter.set_qps({str(key): float(value) for key, value in qps.items()})
+
+    def _guard(self, source: str, fn):
+        return call_with_limit(
+            source,
+            fn,
+            self.limiter,
+            max_attempts=self.max_attempts,
+            sleep=self._sleep,
+            backoff_base=self._backoff_base,
+            backoff_cap=self._backoff_cap,
+        )
 
     def stock_hist(self, code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
-        """新浪 → 腾讯 → 东财。不可用的表（空、缺列、收盘无效、腾讯单位识别不了）不会入库。"""
+        """新浪 → 腾讯 → 东财。不可用的表（空、缺列、收盘无效、腾讯单位识别不了）不会入库。
+
+        每个源先限速。空表、429 和瞬时网络错误在该源最多试 ``max_attempts`` 次，
+        然后才降到下一源。后复权不再用收盘判断腾讯成交量单位。
+        """
         ak = _ak()
         sina = _sina_symbol(code)
         digits = "".join(ch for ch in str(code) if ch.isdigit()).zfill(6)
         adjust_text = adjust or ""
         return fetch_daily_hist(
             [
-                ("sina", lambda: ak.stock_zh_a_hist_sina(symbol=sina, period="daily", start_date=start, end_date=end, adjust=adjust_text)),
-                ("tx", lambda: ak.stock_zh_a_hist_tx(symbol=sina, start_date=start, end_date=end, adjust=adjust_text)),
-                ("em", lambda: ak.stock_zh_a_hist_em(symbol=digits, period="daily", start_date=start, end_date=end, adjust=adjust_text)),
+                (
+                    "sina",
+                    lambda: self._guard(
+                        "sina",
+                        lambda: ak.stock_zh_a_hist_sina(
+                            symbol=sina, period="daily", start_date=start, end_date=end, adjust=adjust_text
+                        ),
+                    ),
+                ),
+                (
+                    "tx",
+                    lambda: self._guard(
+                        "tx",
+                        lambda: ak.stock_zh_a_hist_tx(symbol=sina, start_date=start, end_date=end, adjust=adjust_text),
+                    ),
+                ),
+                (
+                    "em",
+                    lambda: self._guard(
+                        "em",
+                        lambda: ak.stock_zh_a_hist_em(
+                            symbol=digits, period="daily", start_date=start, end_date=end, adjust=adjust_text
+                        ),
+                    ),
+                ),
             ],
             symbol=sina,
             normalize_tx=adjust_text == "",
@@ -491,7 +568,7 @@ class AkshareClient:
         errors: list[str] = []
         # 新浪 ETF 无复权参数，先取未复权再按需近似；东财可带 adjust。
         try:
-            frame = ak.fund_etf_hist_sina(symbol=sina)
+            frame = self._guard("sina", lambda: ak.fund_etf_hist_sina(symbol=sina))
             if frame is not None and not frame.empty:
                 frame = frame.copy()
                 frame["date"] = frame["date"].map(as_date)
@@ -499,7 +576,7 @@ class AkshareClient:
                 end_d = as_date(end)
                 frame = frame[(frame["date"] >= start_d) & (frame["date"] <= end_d)]
                 if adjust in {"hfq", "qfq"}:
-                    # 无独立复权序列时返回空，让上层用未复权+因子1
+                    # 无独立复权序列时返回空，让上层用未复权+因子1。这是主动返回的空表，不再重试。
                     return frame.iloc[0:0]
                 if not frame.empty:
                     return frame
@@ -508,7 +585,10 @@ class AkshareClient:
             errors.append(f"sina:{exc}")
         try:
             digits = "".join(ch for ch in code if ch.isdigit()).zfill(6)
-            frame = ak.fund_etf_hist_em(symbol=digits, period="daily", start_date=start, end_date=end, adjust=adjust or "")
+            frame = self._guard(
+                "em",
+                lambda: ak.fund_etf_hist_em(symbol=digits, period="daily", start_date=start, end_date=end, adjust=adjust or ""),
+            )
             if frame is not None and not frame.empty:
                 return frame
             errors.append("em:empty")
@@ -517,19 +597,19 @@ class AkshareClient:
         raise RuntimeError("ETF 行情失败: " + " | ".join(errors))
 
     def trade_calendar(self) -> pd.DataFrame:
-        return _ak().calendar_trade_date_hist_sina()
+        return self._guard("sina", lambda: _ak().calendar_trade_date_hist_sina())
 
     def index_constituents(self, index_code: str) -> pd.DataFrame:
         ak = _ak()
         code = index_code.split(".")[0]
         errors: list[str] = []
-        for label, call in (
-            ("em_cons", lambda: ak.index_stock_cons(symbol=code)),
-            ("csindex", lambda: ak.index_stock_cons_csindex(symbol=code)),
-            ("sina", lambda: ak.index_stock_cons_sina(symbol=code)),
+        for source, label, call in (
+            ("em", "em_cons", lambda: ak.index_stock_cons(symbol=code)),
+            (None, "csindex", lambda: ak.index_stock_cons_csindex(symbol=code)),
+            ("sina", "sina", lambda: ak.index_stock_cons_sina(symbol=code)),
         ):
             try:
-                frame = call()
+                frame = self._guard(source, call) if source else call()
                 if frame is not None and not frame.empty:
                     return frame
                 errors.append(f"{label}:empty")
@@ -541,7 +621,7 @@ class AkshareClient:
         ak = _ak()
         errors: list[str] = []
         try:
-            return ak.stock_financial_analysis_indicator_em(symbol=symbol)
+            return self._guard("em", lambda: ak.stock_financial_analysis_indicator_em(symbol=symbol))
         except Exception as exc:
             errors.append(f"em:{exc}")
         try:
@@ -554,7 +634,7 @@ class AkshareClient:
     def dividend_splits(self, symbol: str) -> pd.DataFrame:
         ak = _ak()
         digits = symbol.split(".")[0]
-        return ak.stock_history_dividend_detail(symbol=digits, indicator="分红")
+        return self._guard("em", lambda: ak.stock_history_dividend_detail(symbol=digits, indicator="分红"))
 
     def a_share_list(self) -> pd.DataFrame:
         """当前在市沪深京 A 股代码和简称。免费接口，不是付费数据源。
@@ -569,6 +649,9 @@ class AkshareClient:
 
         这是抓取当日的快照，不是逐日时点历史。筛选范围是沪深（不含北交所）。
         1.16.51 之前的 AKShare 曾把这张表截成 100 条，依赖里要求不低于该版本。
+
+        这张表走东方财富 push2。入库只在线程池外面请求一次，失败就中止，
+        不做指数退避，也不要放进并行日线里反复打。
         """
         return _ak().stock_zh_a_st_em()
 
@@ -579,6 +662,22 @@ def _ak():
     except ImportError as exc:
         raise RuntimeError("未安装 akshare。请执行 pip install -e '.[ingest]'") from exc
     return ak
+
+
+_WORKER_SLOT = threading.local()
+
+
+def _bind_worker_id(counter: list[int], lock: threading.Lock) -> None:
+    with lock:
+        counter[0] += 1
+        _WORKER_SLOT.n = counter[0]
+
+
+def _progress_line(index: int, total: int, symbol: str, *, parallel: bool) -> str:
+    if parallel:
+        label = getattr(_WORKER_SLOT, "n", "?")
+        return f"[w{label} {index}/{total}] {symbol}"
+    return f"[{index}/{total}] {symbol}"
 
 
 class AkshareProvider:
@@ -598,9 +697,13 @@ class AkshareProvider:
         with_splits: bool = True,
         progress: bool = True,
         name_map: dict[str, str] | None = None,
+        workers: int = 1,
     ) -> FixtureBundle:
         import socket
 
+        worker_count = int(workers)
+        if worker_count < 1:
+            raise ValueError("workers 必须 >= 1")
         old_timeout = socket.getdefaulttimeout()
         socket.setdefaulttimeout(45)
         try:
@@ -614,6 +717,7 @@ class AkshareProvider:
                 with_splits=with_splits,
                 progress=progress,
                 name_map=name_map,
+                workers=worker_count,
             )
         finally:
             socket.setdefaulttimeout(old_timeout)
@@ -645,6 +749,127 @@ class AkshareProvider:
         except ValueError as exc:
             raise RuntimeError(f"ST 列表无法使用，已中止，避免把 is_st 全部写成 0。{exc}") from exc
 
+    def _load_symbol(
+        self,
+        symbol: str,
+        *,
+        start_text: str,
+        end_text: str,
+        with_fundamentals: bool,
+        with_splits: bool,
+        names: dict[str, str],
+        st_symbols: set[str],
+    ) -> tuple[dict | None, pd.DataFrame | None, pd.DataFrame | None, list[str]]:
+        """抓一只证券。返回 (代码行, 日线, 财务, 警告)。失败时日线为 None，不抛出。"""
+        errors: list[str] = []
+        try:
+            asset_type = infer_asset_type(symbol)
+            lot_size, limit_pct = board_rules(symbol, asset_type)
+            code = symbol.split(".")[0]
+            raw = (
+                self.client.etf_hist(code, start_text, end_text, "")
+                if asset_type == "etf"
+                else self.client.stock_hist(code, start_text, end_text, "")
+            )
+            hfq = (
+                self.client.etf_hist(code, start_text, end_text, "hfq")
+                if asset_type == "etf"
+                else self.client.stock_hist(code, start_text, end_text, "hfq")
+            )
+            if raw is None or raw.empty:
+                raise RuntimeError("空行情")
+            hist_source = str(raw.attrs.get("hist_source") or "") if isinstance(raw, pd.DataFrame) else ""
+            mapped = map_ohlcv(raw)
+            if asset_type != "etf" and hist_source and hist_source != "sina":
+                errors.append(f"{symbol} 未复权日线来自 {hist_source}（新浪不可用或未通过校验，已降级）")
+            hfq_mapped = map_ohlcv(hfq) if hfq is not None and not hfq.empty else pd.DataFrame()
+            factor = _adj_factor(mapped, hfq_mapped)
+            mapped["symbol"] = symbol
+            mapped["adj_factor"] = factor
+            mapped["is_suspended"] = False
+            mapped["split_ratio"] = 1.0
+            mapped["limit_up"] = pd.NA
+            mapped["limit_down"] = pd.NA
+            if with_splits and asset_type == "stock" and hasattr(self.client, "dividend_splits"):
+                try:
+                    splits = map_dividend_splits(self.client.dividend_splits(symbol))
+                    mapped = apply_split_ratios(mapped, splits)
+                except Exception as exc:
+                    errors.append(f"{symbol} 公司行为跳过: {exc}")
+            row = {
+                "symbol": symbol,
+                "name": names.get(symbol) or symbol,
+                "asset_type": asset_type,
+                "exchange": symbol.split(".")[-1],
+                "list_date": mapped["date"].min().isoformat(),
+                "delist_date": "",
+                "lot_size": lot_size,
+                "limit_pct": limit_pct,
+                "is_st": 1 if symbol in st_symbols else 0,
+            }
+            fund = None
+            if with_fundamentals and asset_type == "stock":
+                try:
+                    fund = map_finance_indicators(self.client.finance(symbol), symbol)
+                except Exception as exc:  # 财务接口字段经常变动，行情仍可用
+                    errors.append(f"{symbol} 财务跳过: {exc}")
+            return row, mapped, fund, errors
+        except Exception as exc:
+            errors.append(f"{symbol} 行情失败: {exc}")
+            return None, None, None, errors
+
+    def _load_symbols(
+        self,
+        symbols: list[str],
+        *,
+        start_text: str,
+        end_text: str,
+        with_fundamentals: bool,
+        with_splits: bool,
+        names: dict[str, str],
+        st_symbols: set[str],
+        progress: bool,
+        workers: int,
+    ) -> list[tuple[dict | None, pd.DataFrame | None, pd.DataFrame | None, list[str]]]:
+        """workers=1 时按原顺序逐只打印、逐只抓。更多线程时按输入顺序汇总。"""
+        total = len(symbols)
+        kwargs = dict(
+            start_text=start_text,
+            end_text=end_text,
+            with_fundamentals=with_fundamentals,
+            with_splits=with_splits,
+            names=names,
+            st_symbols=st_symbols,
+        )
+        if workers <= 1:
+            loaded = []
+            for index, symbol in enumerate(symbols, start=1):
+                if progress:
+                    print(_progress_line(index, total, symbol, parallel=False), flush=True)
+                loaded.append(self._load_symbol(symbol, **kwargs))
+            return loaded
+
+        print_lock = threading.Lock()
+        id_lock = threading.Lock()
+        counter = [0]
+
+        def job(index: int, symbol: str):
+            if progress:
+                with print_lock:
+                    print(_progress_line(index, total, symbol, parallel=True), flush=True)
+            return self._load_symbol(symbol, **kwargs)
+
+        slots: list = [None] * total
+        with ThreadPoolExecutor(
+            max_workers=workers,
+            initializer=_bind_worker_id,
+            initargs=(counter, id_lock),
+        ) as pool:
+            futures = [pool.submit(job, index, symbol) for index, symbol in enumerate(symbols, start=1)]
+            for index, future in enumerate(futures, start=1):
+                slots[index - 1] = future.result()
+        return slots
+
     def _fetch_impl(
         self,
         symbols: list[str],
@@ -656,8 +881,10 @@ class AkshareProvider:
         with_splits: bool = True,
         progress: bool = True,
         name_map: dict[str, str] | None = None,
+        workers: int = 1,
     ) -> FixtureBundle:
         fetch_date = fetch_date or end
+        # 风险警示板在线程池外只取一次。worker 里不要再打 stock_zh_a_st_em。
         st_symbols = self._require_st_symbols()
         names = {str(key): str(value) for key, value in (name_map or {}).items() if value}
         # 空字符串和纯空白都不是指数代码，单票入库不会在这里补沪深300成分。
@@ -683,57 +910,25 @@ class AkshareProvider:
             )
         start_text = start.strftime("%Y%m%d")
         end_text = end.strftime("%Y%m%d")
-        total = len(symbols)
-        for index, symbol in enumerate(symbols, start=1):
-            if progress:
-                print(f"[{index}/{total}] {symbol}", flush=True)
-            try:
-                asset_type = infer_asset_type(symbol)
-                lot_size, limit_pct = board_rules(symbol, asset_type)
-                code = symbol.split(".")[0]
-                raw = self.client.etf_hist(code, start_text, end_text, "") if asset_type == "etf" else self.client.stock_hist(code, start_text, end_text, "")
-                hfq = self.client.etf_hist(code, start_text, end_text, "hfq") if asset_type == "etf" else self.client.stock_hist(code, start_text, end_text, "hfq")
-                if raw is None or raw.empty:
-                    raise RuntimeError("空行情")
-                hist_source = str(raw.attrs.get("hist_source") or "") if isinstance(raw, pd.DataFrame) else ""
-                mapped = map_ohlcv(raw)
-                if asset_type != "etf" and hist_source and hist_source != "sina":
-                    errors.append(f"{symbol} 未复权日线来自 {hist_source}（新浪不可用或未通过校验，已降级）")
-                hfq_mapped = map_ohlcv(hfq) if hfq is not None and not hfq.empty else pd.DataFrame()
-                factor = _adj_factor(mapped, hfq_mapped)
-                mapped["symbol"] = symbol
-                mapped["adj_factor"] = factor
-                mapped["is_suspended"] = False
-                mapped["split_ratio"] = 1.0
-                mapped["limit_up"] = pd.NA
-                mapped["limit_down"] = pd.NA
-                if with_splits and asset_type == "stock" and hasattr(self.client, "dividend_splits"):
-                    try:
-                        splits = map_dividend_splits(self.client.dividend_splits(symbol))
-                        mapped = apply_split_ratios(mapped, splits)
-                    except Exception as exc:
-                        errors.append(f"{symbol} 公司行为跳过: {exc}")
-                bar_parts.append(mapped)
-                symbol_rows.append(
-                    {
-                        "symbol": symbol,
-                        "name": names.get(symbol) or symbol,
-                        "asset_type": asset_type,
-                        "exchange": symbol.split(".")[-1],
-                        "list_date": mapped["date"].min().isoformat(),
-                        "delist_date": "",
-                        "lot_size": lot_size,
-                        "limit_pct": limit_pct,
-                        "is_st": 1 if symbol in st_symbols else 0,
-                    }
-                )
-                if with_fundamentals and asset_type == "stock":
-                    try:
-                        fund_parts.append(map_finance_indicators(self.client.finance(symbol), symbol))
-                    except Exception as exc:  # 财务接口字段经常变动，行情仍可用
-                        errors.append(f"{symbol} 财务跳过: {exc}")
-            except Exception as exc:
-                errors.append(f"{symbol} 行情失败: {exc}")
+        loaded = self._load_symbols(
+            symbols,
+            start_text=start_text,
+            end_text=end_text,
+            with_fundamentals=with_fundamentals,
+            with_splits=with_splits,
+            names=names,
+            st_symbols=st_symbols,
+            progress=progress,
+            workers=workers,
+        )
+        for row, bars, fund, symbol_errors in loaded:
+            errors.extend(symbol_errors)
+            if row is None or bars is None:
+                continue
+            symbol_rows.append(row)
+            bar_parts.append(bars)
+            if fund is not None:
+                fund_parts.append(fund)
         if not bar_parts:
             detail = "；".join(errors) or "没有返回行情"
             raise RuntimeError(f"AKShare 没有抓到任何证券。{detail}")

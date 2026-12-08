@@ -27,6 +27,10 @@ def test_ingest_parser_etfs_and_index_default_empty():
     assert args.index_code == ""
     assert args.append_dataset_id == 0
     assert args.as_new_dataset is False
+    assert args.workers == 1
+    assert args.sina_qps is None
+    assert args.tx_qps is None
+    assert args.em_qps is None
 
 
 def test_resolve_symbols_symbols_only_no_silent_etfs():
