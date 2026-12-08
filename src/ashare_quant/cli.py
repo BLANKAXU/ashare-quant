@@ -34,7 +34,7 @@ def resolve_ingest_index_code(index_code: str | None, universe: str | None) -> s
 DATA_LIMITATIONS_NOTE = (
     "研究抓取，非商业授权。"
     "成分保留当前样本纳入日期，缺已调出股票（幸存者偏差）；"
-    "is_st 只是入库时的风险警示板快照，没有时点 ST 历史，也不改写涨跌停；"
+    "is_st 只是入库时按证券简称启发式打的当前快照，没有时点 ST 历史，也不改写涨跌停；"
     "退市后按最后收盘价冻结可能低估损失；"
     "公司行为来自公开分红送转表，缺表时 split_ratio=1；"
     "交易日历来自新浪。"

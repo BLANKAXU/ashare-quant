@@ -18,7 +18,9 @@ from ashare_quant.data.providers import (
     AkshareProvider,
     map_a_share_codes,
     map_st_symbols,
+    name_implies_st,
     select_screening_universe,
+    st_symbols_from_names,
 )
 from ashare_quant.data.store import DataStore
 from ashare_quant.research.j_screen import run_j_screen, screen_j_below
@@ -32,9 +34,11 @@ def test_universe_notes_document_free_akshare_scope():
     assert "ETF" in A_SHARE_UNIVERSE_NOTE
     assert "退市" in A_SHARE_UNIVERSE_NOTE
     assert "北交所" in A_SHARE_UNIVERSE_NOTE
-    assert "stock_zh_a_st_em" in ST_SNAPSHOT_NOTE
+    assert "简称" in ST_SNAPSHOT_NOTE
+    assert "ST" in ST_SNAPSHOT_NOTE
     assert "时点" in ST_SNAPSHOT_NOTE
     assert "涨跌停" in ST_SNAPSHOT_NOTE
+    assert "不再请求" in ST_SNAPSHOT_NOTE or "默认不再" in ST_SNAPSHOT_NOTE
 
 
 def test_is_beijing_by_suffix_or_exchange_field():
@@ -122,20 +126,46 @@ def test_map_st_symbols_from_risk_board_codes():
     assert map_st_symbols(raw) == {"000001.SZ", "600000.SH"}
 
 
-class _BoardClient:
-    """两只股票的未复权日线，ST 名单由测试注入。"""
+def test_name_implies_st_covers_star_st_and_spares_s_prefix():
+    assert name_implies_st("ST海王")
+    assert name_implies_st("*ST美丽")
+    assert name_implies_st("  *st 皇庭 ")
+    assert not name_implies_st("S佳通")
+    assert not name_implies_st("平安银行")
+    assert not name_implies_st("")
+    assert st_symbols_from_names(
+        {
+            "000078.SZ": "ST海王",
+            "000010.SZ": "*ST美丽",
+            "600182.SH": "S佳通",
+            "000001.SZ": "平安银行",
+        }
+    ) == {"000078.SZ", "000010.SZ"}
 
-    def __init__(self, st_codes: list[str] | None = None, *, fail_st: bool = False):
-        self.st_codes = [] if st_codes is None else st_codes
-        self.fail_st = fail_st
+
+class _BoardClient:
+    """两只股票的未复权日线；简称由 name_map 或 a_share_list 提供。"""
+
+    def __init__(self, *, fail_names: bool = False, universe_names: dict[str, str] | None = None):
+        self.fail_names = fail_names
+        self.universe_names = universe_names or {}
         self.st_calls = 0
+        self.a_share_calls = 0
         self.adjusts: list[str] = []
 
     def st_list(self) -> pd.DataFrame:
         self.st_calls += 1
-        if self.fail_st:
-            raise RuntimeError("风险警示板超时")
-        return pd.DataFrame({"代码": self.st_codes, "名称": ["ST样本"] * len(self.st_codes)})
+        raise AssertionError("默认入库路径不应再调用 st_list / stock_zh_a_st_em")
+
+    def a_share_list(self) -> pd.DataFrame:
+        self.a_share_calls += 1
+        if self.fail_names:
+            raise RuntimeError("A股名单超时")
+        rows = [
+            {"code": symbol.split(".")[0], "name": name}
+            for symbol, name in self.universe_names.items()
+        ]
+        return pd.DataFrame(rows)
 
     def trade_calendar(self) -> pd.DataFrame:
         return pd.DataFrame({"trade_date": ["2024-01-02", "2024-01-03"]})
@@ -163,24 +193,27 @@ class _BoardClient:
         raise AssertionError("ST 测试不应拉公司行为")
 
 
-def test_fetch_sets_is_st_from_mocked_list_and_persists(tmp_path):
-    client = _BoardClient(["000001"])
+def test_fetch_sets_is_st_from_name_heuristic_and_persists(tmp_path):
+    client = _BoardClient()
     provider = AkshareProvider(client=client)
     bundle = provider.fetch(
-        ["000001.SZ", "000002.SZ"],
+        ["000001.SZ", "000002.SZ", "600182.SH"],
         date(2024, 1, 2),
         date(2024, 1, 3),
         with_fundamentals=False,
         with_splits=False,
         progress=False,
-        name_map={"000001.SZ": "ST平安", "000002.SZ": "万科A"},
+        name_map={"000001.SZ": "*ST平安", "000002.SZ": "万科A", "600182.SH": "S佳通"},
     )
-    assert client.st_calls == 1
+    assert client.st_calls == 0
+    assert client.a_share_calls == 0
     flagged = bundle.symbols.set_index("symbol")
     assert int(flagged.loc["000001.SZ", "is_st"]) == 1
     assert int(flagged.loc["000002.SZ", "is_st"]) == 0
-    assert flagged.loc["000001.SZ", "name"] == "ST平安"
+    assert int(flagged.loc["600182.SH", "is_st"]) == 0
+    assert flagged.loc["000001.SZ", "name"] == "*ST平安"
     assert flagged.loc["000002.SZ", "name"] == "万科A"
+    assert flagged.loc["600182.SH", "name"] == "S佳通"
     # 当前 ST 不改写历史涨跌停。主板仍是 10%，不是 ST 的 5%。
     assert float(flagged.loc["000001.SZ", "limit_pct"]) == pytest.approx(0.10)
     assert client.adjusts[0] == ""
@@ -199,11 +232,32 @@ def test_fetch_sets_is_st_from_mocked_list_and_persists(tmp_path):
     stored = loaded.symbols.set_index("symbol")
     assert int(stored.loc["000001.SZ", "is_st"]) == 1
     assert int(stored.loc["000002.SZ", "is_st"]) == 0
+    assert int(stored.loc["600182.SH", "is_st"]) == 0
     store.close()
 
 
-def test_fetch_refuses_to_zero_is_st_when_st_list_fails():
-    provider = AkshareProvider(client=_BoardClient(fail_st=True))
+def test_fetch_without_name_map_uses_a_share_list_once():
+    client = _BoardClient(
+        universe_names={"000001.SZ": "ST样本", "000002.SZ": "普通股"},
+    )
+    provider = AkshareProvider(client=client)
+    bundle = provider.fetch(
+        ["000001.SZ", "000002.SZ"],
+        date(2024, 1, 2),
+        date(2024, 1, 3),
+        with_fundamentals=False,
+        with_splits=False,
+        progress=False,
+    )
+    assert client.st_calls == 0
+    assert client.a_share_calls == 1
+    flagged = bundle.symbols.set_index("symbol")
+    assert int(flagged.loc["000001.SZ", "is_st"]) == 1
+    assert int(flagged.loc["000002.SZ", "is_st"]) == 0
+
+
+def test_fetch_refuses_to_zero_is_st_when_names_unavailable():
+    provider = AkshareProvider(client=_BoardClient(fail_names=True))
     with pytest.raises(RuntimeError, match="is_st"):
         provider.fetch(
             ["000001.SZ"],

@@ -25,10 +25,12 @@ A_SHARE_UNIVERSE_NOTE = (
 )
 
 ST_SNAPSHOT_NOTE = (
-    "symbols.is_st 来自 AKShare stock_zh_a_st_em（东方财富沪深风险警示板）的当前快照，"
-    "不是时点 ST 历史；某日是否曾经 ST 以后再做。"
-    "这张表的范围是沪深风险警示，不含北交所。"
-    "名单为空或接口失败时不会静默把全部 is_st 写成 0：失败会中止入库，空名单会写入警告。"
+    "symbols.is_st 按入库时证券简称启发式判定：去掉空白后转大写，名称含 ST 子串（覆盖 ST/*ST）则记 1。"
+    "这是抓取当日的简称快照，不是时点 ST 历史；某日是否曾经 ST 以后再做。"
+    "简称优先用已有 name_map（全部 A 股路径零额外请求）；缺简称时再取一次 stock_info_a_code_name（交易所源）。"
+    "默认不再请求东方财富 stock_zh_a_st_em / push2 风险警示板。"
+    "默认筛选池不含北交所，故该启发式通常也不覆盖北交所。"
+    "拿不到可靠简称时不会静默把全部 is_st 写成 0：会中止入库。"
     "is_st 不改写历史涨跌停，涨跌幅仍只按代码板块。"
 )
 
@@ -179,8 +181,26 @@ def select_screening_universe(frame: pd.DataFrame, *, include_bj: bool = False) 
     return out[columns].reset_index(drop=True)
 
 
+def name_implies_st(name: object) -> bool:
+    """证券简称去掉空白后转大写，含 ``ST`` 子串则视为当前 ST（覆盖 ST/*ST）。
+
+    ``S佳通`` 这类仅含 S、不含 ST 的简称不会被标上。
+    """
+    text = "".join(str(name or "").split()).upper()
+    return "ST" in text
+
+
+def st_symbols_from_names(name_map: dict[str, str] | None) -> set[str]:
+    """由证券简称映射推导当前 ST 代码集合。"""
+    return {
+        str(symbol)
+        for symbol, name in (name_map or {}).items()
+        if name_implies_st(name)
+    }
+
+
 def map_st_symbols(raw: pd.DataFrame) -> set[str]:
-    """风险警示板当前代码。空表表示这份快照里没有 ST，不是「忘记查询」。"""
+    """风险警示板当前代码（备用映射，默认入库路径不再调用）。空表表示这份快照里没有 ST。"""
     if raw is None or raw.empty:
         return set()
     code_col = _pick(raw, "代码", "code", "symbol", "证券代码")
@@ -566,10 +586,10 @@ class AkshareClient:
         return _ak().stock_info_a_code_name()
 
     def st_list(self) -> pd.DataFrame:
-        """当前沪深风险警示板。免费接口 ``stock_zh_a_st_em``，列含代码、名称。
+        """当前沪深风险警示板（备用；默认入库路径不再调用）。
 
-        这是抓取当日的快照，不是逐日时点历史。筛选范围是沪深（不含北交所）。
-        1.16.51 之前的 AKShare 曾把这张表截成 100 条，依赖里要求不低于该版本。
+        免费接口 ``stock_zh_a_st_em``，列含代码、名称。这是抓取当日的快照，不是逐日时点历史。
+        筛选范围是沪深（不含北交所）。1.16.51 之前的 AKShare 曾把这张表截成 100 条。
         """
         return _ak().stock_zh_a_st_em()
 
@@ -631,20 +651,51 @@ class AkshareProvider:
             raise RuntimeError("全部 A 股名单在剔除 ETF 或北交所后为空")
         return selected
 
-    def _require_st_symbols(self) -> set[str]:
-        """当前 ST 代码。拿不到名单就失败，避免把 is_st 全部写成 0。"""
-        if not hasattr(self.client, "st_list"):
-            raise RuntimeError("行情客户端没有 st_list，已中止，避免把 is_st 全部写成 0")
+    def _resolve_symbol_names(
+        self,
+        symbols: list[str],
+        name_map: dict[str, str] | None,
+    ) -> dict[str, str]:
+        """为 is_st 简称启发式准备名称。优先用已有 name_map；缺则拉一次 A 股名单。"""
+        names = {
+            str(key): str(value)
+            for key, value in (name_map or {}).items()
+            if value is not None and str(value).strip()
+        }
+        missing = [symbol for symbol in symbols if symbol not in names]
+        if not missing:
+            return names
+        if not hasattr(self.client, "a_share_list"):
+            raise RuntimeError(
+                "缺少证券简称且行情客户端没有 a_share_list，已中止，避免把 is_st 全部写成 0"
+            )
         try:
-            raw = self.client.st_list()
+            raw = self.client.a_share_list()
         except Exception as exc:
-            raise RuntimeError(f"无法取得当前 ST 列表，已中止，避免把 is_st 全部写成 0。{exc}") from exc
-        if not isinstance(raw, pd.DataFrame):
-            raise RuntimeError("ST 列表返回无效，已中止，避免把 is_st 全部写成 0")
+            raise RuntimeError(
+                f"无法取得证券简称名单，已中止，避免把 is_st 全部写成 0。{exc}"
+            ) from exc
+        if raw is None or not isinstance(raw, pd.DataFrame) or raw.empty:
+            raise RuntimeError("证券简称名单为空，已中止，避免把 is_st 全部写成 0")
         try:
-            return map_st_symbols(raw)
+            mapped = map_a_share_codes(raw)
         except ValueError as exc:
-            raise RuntimeError(f"ST 列表无法使用，已中止，避免把 is_st 全部写成 0。{exc}") from exc
+            raise RuntimeError(
+                f"证券简称名单无法使用，已中止，避免把 is_st 全部写成 0。{exc}"
+            ) from exc
+        for record in mapped.to_dict("records"):
+            symbol = str(record["symbol"])
+            name = str(record.get("name") or "").strip()
+            if name and symbol not in names:
+                names[symbol] = name
+        still = [symbol for symbol in symbols if symbol not in names]
+        if still:
+            preview = "、".join(still[:8])
+            more = f" 等 {len(still)} 只" if len(still) > 8 else ""
+            raise RuntimeError(
+                f"部分证券缺少简称，已中止，避免把 is_st 全部写成 0。缺失: {preview}{more}"
+            )
+        return names
 
     def _fetch_impl(
         self,
@@ -659,8 +710,8 @@ class AkshareProvider:
         name_map: dict[str, str] | None = None,
     ) -> FixtureBundle:
         fetch_date = fetch_date or end
-        st_symbols = self._require_st_symbols()
-        names = {str(key): str(value) for key, value in (name_map or {}).items() if value}
+        names = self._resolve_symbol_names(symbols, name_map)
+        st_symbols = st_symbols_from_names(names)
         # 空字符串和纯空白都不是指数代码，单票入库不会在这里补沪深300成分。
         index_code = str(index_code).strip() if index_code is not None else ""
         index_code = index_code or None
@@ -677,11 +728,6 @@ class AkshareProvider:
         bar_parts = []
         fund_parts = []
         errors = []
-        if not st_symbols:
-            errors.append(
-                "当前 ST 列表为空，本次 is_st 全部写 0。"
-                "请确认 stock_zh_a_st_em 没有被截断；这不是时点 ST 历史。"
-            )
         start_text = start.strftime("%Y%m%d")
         end_text = end.strftime("%Y%m%d")
         total = len(symbols)
