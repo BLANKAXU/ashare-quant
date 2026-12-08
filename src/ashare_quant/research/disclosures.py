@@ -171,11 +171,12 @@ def render_report_md(report: dict) -> str:
         if counts:
             lines.append(
                 "- 扫描 {n_scanned} 只，排除 ETF {etf}、北交所 {bj}、ST {st}、"
-                "J 缺失 {missing}、J 不低于阈值 {above}。".format(
+                "ST 未知 {n_st_unknown}、J 缺失 {missing}、J 不低于阈值 {above}。".format(
                     n_scanned=counts.get("n_scanned", 0),
                     etf=counts.get("n_excluded_etf", 0),
                     bj=counts.get("n_excluded_bj", 0),
                     st=counts.get("n_excluded_st", 0),
+                    n_st_unknown=counts.get("n_st_unknown", 0),
                     missing=counts.get("n_j_missing", 0),
                     above=counts.get("n_j_not_below", 0),
                 )
