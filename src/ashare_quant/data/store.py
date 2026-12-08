@@ -261,6 +261,17 @@ class DataStore:
         self.write_manifest(dataset.id)
         return dataset
 
+    def update_note(self, dataset_id: int, note: str) -> None:
+        """只改数据集备注，不改行情，也不改 content_hash。"""
+        row = self._conn.execute("SELECT id FROM dataset_versions WHERE id = ?", (dataset_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"数据集不存在: {dataset_id}")
+        self._conn.execute(
+            "UPDATE dataset_versions SET note = ? WHERE id = ?",
+            (note, int(dataset_id)),
+        )
+        self._conn.commit()
+
     def write_manifest(self, dataset_id: int | None = None) -> Path:
         """导出简单 manifest（id/hash/symbols/n_bars），便于审计；不入库行情本身。
 

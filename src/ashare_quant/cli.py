@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from datetime import date
 
 from ashare_quant.config import BacktestConfig, FeeConfig
+from ashare_quant.data.daily_refresh import DAILY_REFRESH_DEFAULT_WORKERS, run_daily_refresh
 from ashare_quant.data.providers import (
     A_SHARE_UNIVERSE_NOTE,
     ST_SNAPSHOT_NOTE,
@@ -153,6 +155,81 @@ def apply_ingest_throttle(provider: AkshareProvider, args: argparse.Namespace) -
         client.apply_qps(overrides)
 
 
+def resolve_daily_refresh_request(args: argparse.Namespace) -> None:
+    """日更只 upsert 已有数据集。没写宇宙时与 ``--universe all`` 相同。"""
+    if getattr(args, "as_new_dataset", False):
+        raise SystemExit("daily-refresh 写入已有数据集，不接受 --as-new-dataset")
+    if not str(getattr(args, "asof", "") or "").strip():
+        raise SystemExit("daily-refresh 需要 --asof YYYY-MM-DD")
+    if int(getattr(args, "append_dataset_id", 0) or 0) <= 0:
+        raise SystemExit("daily-refresh 需要 --append-dataset-id")
+    if not str(args.symbols or "").strip() and not str(args.universe or "").strip():
+        args.universe = "all"
+
+
+def resolve_daily_refresh_workers(workers: int, *, explicit: bool) -> tuple[int, str]:
+    """显式 ``--workers`` 照用（含 1=串行）。省略时日更用 8，去打满已有分源限速。
+
+    full 入库不走这里，省略 ``--workers`` 时仍是 1。
+    """
+    count = int(workers)
+    if count < 1:
+        raise SystemExit("--workers 必须 >= 1")
+    if explicit:
+        return count, "cli"
+    return DAILY_REFRESH_DEFAULT_WORKERS, "daily-refresh-default"
+
+
+def _workers_flag_explicit(argv: list[str] | None) -> bool:
+    source = sys.argv[1:] if argv is None else argv
+    return "--workers" in source
+
+
+def _run_daily_refresh_command(args: argparse.Namespace, argv: list[str] | None) -> None:
+    resolve_daily_refresh_request(args)
+    if args.source != "akshare":
+        raise SystemExit("daily-refresh 的线上降级走 akshare；--source 请用 akshare")
+    workers, workers_source = resolve_daily_refresh_workers(
+        int(args.workers), explicit=_workers_flag_explicit(argv)
+    )
+    provider = AkshareProvider()
+    apply_ingest_throttle(provider, args)
+    symbols = _resolve_symbols(args, provider)
+    if not symbols:
+        raise SystemExit("daily-refresh 没有证券。请传 --symbols，或让默认宇宙展开全部 A 股")
+    asof = as_date(args.asof)
+    if asof is None:
+        raise SystemExit(f"无法解析 --asof {args.asof}")
+    sample_size = 0 if args.no_cross_check else int(args.sample_size)
+    if sample_size < 0:
+        raise SystemExit("--sample-size 不能为负")
+    if int(args.batch_size) < 1:
+        raise SystemExit("--batch-size 必须 >= 1")
+    store = DataStore(store_dir())
+    try:
+        try:
+            report = run_daily_refresh(
+                store,
+                dataset_id=int(args.append_dataset_id),
+                asof=asof,
+                symbols=symbols,
+                provider=provider,
+                workers=workers,
+                workers_source=workers_source,
+                batch_size=int(args.batch_size),
+                sample_size=sample_size,
+                vipdoc=args.vipdoc or None,
+                report_dir=runs_dir(),
+                enable_tdx=sample_size > 0,
+                progress=True,
+            )
+        except KeyError as exc:
+            raise SystemExit(str(exc)) from exc
+    finally:
+        store.close()
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建 CLI 参数解析器（供 main 与单测共用）。"""
     parser = argparse.ArgumentParser(description="A股日频量化研究。仅回测，不下单。")
@@ -200,10 +277,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest.add_argument("--name", default="", help="新数据集名称")
     ingest.add_argument(
+        "--mode",
+        choices=["full", "daily-refresh"],
+        default="full",
+        help="full=现有入库。daily-refresh=只补 --asof 当日以及 store 认定的缺口，不重拉已覆盖历史",
+    )
+    ingest.add_argument("--asof", default="", help="daily-refresh 的交易日，YYYY-MM-DD")
+    ingest.add_argument(
+        "--batch-size",
+        type=int,
+        default=200,
+        help="daily-refresh 每批 store.extend 的证券数，边抓边落盘",
+    )
+    ingest.add_argument(
+        "--sample-size",
+        type=int,
+        default=20,
+        help="daily-refresh 用腾讯/新浪（可选 tdxdata）抽样核对 asof OHLC 的只数。失败不阻断入库",
+    )
+    ingest.add_argument(
+        "--no-cross-check",
+        action="store_true",
+        help="daily-refresh 跳过抽样核对",
+    )
+    ingest.add_argument(
+        "--vipdoc",
+        default="",
+        help="通达信 vipdoc 目录。默认读环境变量 ASHARE_TDX_VIPDOC；没有则 daily_refresh_degraded=no_vipdoc 并走线上",
+    )
+    ingest.add_argument(
         "--workers",
         type=int,
         default=1,
-        help="并行抓取线程数。默认 1，与原先逐票串行一致",
+        help=(
+            "并行抓取线程数。full 模式默认 1，与原先逐票串行一致。"
+            "daily-refresh 省略本参数时用 8，以打满新浪/腾讯/东财限速；显式传入（含 1）则照用"
+        ),
     )
     ingest.add_argument("--sina-qps", type=float, default=None, help="新浪日线限速，默认约 10 次/秒")
     ingest.add_argument("--tx-qps", type=float, default=None, help="腾讯日线限速，默认约 10 次/秒")
@@ -278,6 +387,9 @@ def main(argv: list[str] | None = None) -> None:
                 ensure_ascii=False,
             )
         )
+        return
+    if args.command == "ingest" and getattr(args, "mode", "full") == "daily-refresh":
+        _run_daily_refresh_command(args, argv)
         return
     if args.command == "ingest":
         store = DataStore(store_dir())

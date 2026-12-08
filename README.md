@@ -160,7 +160,25 @@ python -m ashare_quant.cli ingest \
   --name a-share-screening-parallel
 ```
 
-每次 AKShare 入库都会拉当前风险警示板 `stock_zh_a_st_em`，写入 `symbols.is_st`（在名单上为 1，否则为 0）。这是**抓取当天的快照**，不是逐日时点 ST；接口失败会中止，不会把全部 `is_st` 写成 0。空名单会在警告里说明。这张表是沪深风险警示，不含北交所。`is_st` **不改写**历史涨跌停，涨跌幅仍只按板块。
+asof 日的全市场日线用 `daily-refresh`。它只补这一天，以及 `DataStore.missing_range` 认定的缺口（通常是覆盖末日的下一天到 asof），不会把已经入库的多年历史再拉一遍。已有的 volume=0 densify 占位会被当天真实行情 upsert 盖掉。每批 `store.extend` 落盘，中断后用同一条命令重跑，只补还没写上的代码。
+
+没写 `--symbols` / `--universe` 时宇宙与 `--universe all` 相同：当前在市沪深 A 股，默认不含北交所，要含北交所再加 `--include-bj`。线上只拉未复权日线，走已经合入的 `--workers` 和分源限速；不拉后复权、财务和公司行为。省略 `--workers` 时日更用 8 条线程，显式 `--workers 1` 仍是串行。full 入库省略 `--workers` 时仍是 1。
+
+本机有通达信 vipdoc 时设 `ASHARE_TDX_VIPDOC`（或 `--vipdoc`）走本地主读。云上通常没有这份目录，会打印 `daily_refresh_degraded=no_vipdoc` 再走上面的线上日更。抽样默认 20 只，用腾讯/新浪对照 asof 的 OHLC，装了可选 `tdxdata` 时再抽一笔；对不上只写进报告，不回滚入库。
+
+```bash
+python -m ashare_quant.cli ingest \
+  --source akshare \
+  --mode daily-refresh \
+  --asof 2026-12-08 \
+  --append-dataset-id 5 \
+  --workers 8 \
+  --no-cross-check
+```
+
+审计 JSON 打在 stdout，进度和 `daily_refresh_degraded=...` 打在 stderr，同一份 JSON 写入 `runs/daily-refresh-<asof>-ds<id>.json`。验收看墙钟、覆盖、asof 日 volume=0（停牌/未上市和待核实占位分开）、失败名单，以及是否降级。有 vipdoc 的目标是 5 分钟内；没有本地目录时打降级日志，目标 15 分钟内。这是增量日更，不是冷启动全历史。`store.extend` 会重写该数据集的行情文件，所以 `--batch-size`（默认 200）是在中断后能续跑和少几次整库重写之间取的数。
+
+每次 AKShare 入库都会拉当前风险警示板 `stock_zh_a_st_em`，写入 `symbols.is_st`（在名单上为 1，否则为 0）。这是**抓取当天的快照**，不是逐日时点 ST；接口失败会中止，不会把全部 `is_st` 写成 0。空名单会在警告里说明。这张表是沪深风险警示，不含北交所。`is_st` **不改写**历史涨跌停，涨跌幅仍只按板块。日更路径不刷新这张 ST 快照。
 
 每次写入会更新 `data/store/manifests.json`（id、hash、symbols、n_bars）。
 
