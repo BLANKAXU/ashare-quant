@@ -252,6 +252,10 @@ class _HistClient:
     def dividend_splits(self, symbol: str) -> pd.DataFrame:
         raise AssertionError("单票行情测试不应拉公司行为")
 
+    def st_list(self) -> pd.DataFrame:
+        """这组测试不覆盖 ST。空表是显式快照，不是把 is_st 写死成 0。"""
+        return pd.DataFrame(columns=["代码", "名称"])
+
 
 def _fetch_one(client: _HistClient, index_code):
     provider = AkshareProvider(client=client)

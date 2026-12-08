@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ingest = ["akshare>=1.14"]
+ingest = ["akshare>=1.16.51"]
 qlib = ["pyqlib>=0.9.6"]
 dev = ["pytest>=8"]
 

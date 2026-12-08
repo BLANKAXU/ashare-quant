@@ -8,7 +8,7 @@ import time
 from datetime import date
 
 from ashare_quant.config import BacktestConfig, FeeConfig
-from ashare_quant.data.providers import AkshareProvider, to_exchange_symbol
+from ashare_quant.data.providers import A_SHARE_UNIVERSE_NOTE, ST_SNAPSHOT_NOTE, AkshareProvider, to_exchange_symbol
 from ashare_quant.data.store import DataStore
 from ashare_quant.experiment import run_demo, run_from_dataset
 from ashare_quant.models import as_date
@@ -34,7 +34,7 @@ def resolve_ingest_index_code(index_code: str | None, universe: str | None) -> s
 DATA_LIMITATIONS_NOTE = (
     "研究抓取，非商业授权。"
     "成分保留当前样本纳入日期，缺已调出股票（幸存者偏差）；"
-    "无时点 ST 表；"
+    "is_st 只是入库时的风险警示板快照，没有时点 ST 历史，也不改写涨跌停；"
     "退市后按最后收盘价冻结可能低估损失；"
     "公司行为来自公开分红送转表，缺表时 split_ratio=1；"
     "交易日历来自新浪。"
@@ -98,6 +98,14 @@ def _resolve_symbols(args: argparse.Namespace, provider: AkshareProvider) -> lis
         else:
             cons = map_constituent_snapshot(raw, "000300.SH", as_date(args.end) or date.today())
         symbols.extend(str(item) for item in cons["symbol"].tolist())
+    if args.universe == "all":
+        frame = provider.list_a_share_universe(include_bj=bool(getattr(args, "include_bj", False)))
+        names = dict(getattr(provider, "_universe_names", {}) or {})
+        for record in frame.to_dict("records"):
+            symbol = str(record["symbol"])
+            names[symbol] = str(record.get("name") or symbol)
+            symbols.append(symbol)
+        provider._universe_names = names
     if args.etfs:
         symbols.extend(item.strip() for item in args.etfs.split(",") if item.strip())
     # normalize + dedupe
@@ -125,7 +133,17 @@ def build_parser() -> argparse.ArgumentParser:
     ingest = sub.add_parser("ingest", help="把夹具或真实行情写入本地库（研究只读本地）")
     ingest.add_argument("--source", choices=["fixture", "akshare"], required=True)
     ingest.add_argument("--symbols", default="", help="逗号分隔，例如 000001.SZ,510300.SH")
-    ingest.add_argument("--universe", default="", choices=["", "hs300"], help="自动加入沪深300当前成分")
+    ingest.add_argument(
+        "--universe",
+        default="",
+        choices=["", "hs300", "all"],
+        help="hs300=沪深300当前成分；all=全部A股（当前在市股票，不含ETF、不含退市，默认不含北交所）",
+    )
+    ingest.add_argument(
+        "--include-bj",
+        action="store_true",
+        help="与 --universe all 合用时保留北交所 .BJ；默认排除",
+    )
     ingest.add_argument(
         "--etfs",
         default="",
@@ -238,6 +256,7 @@ def main(argv: list[str] | None = None) -> None:
             # 单票默认不拉成分；只有显式 --index-code 或 --universe hs300 才快照成分
             index_code = resolve_ingest_index_code(args.index_code, args.universe)
             symbols = _resolve_symbols(args, provider)
+            name_map = getattr(provider, "_universe_names", None)
             if not symbols:
                 raise SystemExit("AKShare 入库需要 --symbols 或 --universe")
             fetch_start, fetch_end = start, end
@@ -275,6 +294,9 @@ def main(argv: list[str] | None = None) -> None:
                     return
 
             print(f"准备抓取 {len(symbols)} 只证券，{fetch_start} .. {fetch_end}")
+            if args.universe == "all":
+                print(A_SHARE_UNIVERSE_NOTE)
+            print(ST_SNAPSHOT_NOTE)
             t0 = time.time()
             try:
                 bundle = provider.fetch(
@@ -284,6 +306,7 @@ def main(argv: list[str] | None = None) -> None:
                     index_code=index_code or None,
                     with_fundamentals=not args.no_fundamentals,
                     with_splits=not args.no_splits,
+                    name_map=name_map,
                 )
             except RuntimeError as exc:
                 if append_id and "交易日历" in str(exc):

@@ -20,6 +20,7 @@ from ashare_quant.research.disclosures import (
     render_report_md,
     sign_counts,
 )
+from ashare_quant.research.j_screen import run_j_screen
 from ashare_quant.research.kdj import attach_kdj, holding_trades, j_cross_below_zero, series_frame
 from ashare_quant.research.similar import screen_pm05, screen_rally_fade
 
@@ -187,7 +188,7 @@ def write_study(out: Path, report: dict, frames: dict[str, pd.DataFrame]) -> Pat
 def add_research_parser(subparsers: argparse._SubParsersAction) -> None:
     research = subparsers.add_parser(
         "research",
-        help="单票 KDJ 或相似日（只读本地库，不下单）",
+        help="KDJ、相似日或 J 截面（只读本地库，不下单）",
         description=(
             "研究统计，不构成投资建议。费用与滑点不建模。"
             "价格用库内 OHLC 原值，不乘 adj_factor；AKShare 来源即未复权价。"
@@ -208,6 +209,19 @@ def add_research_parser(subparsers: argparse._SubParsersAction) -> None:
     similar.add_argument("--rally-min", type=float, default=0.03, help="冲高：最高较前收的最小涨幅")
     similar.add_argument("--close-max", type=float, default=0.01, help="回落：收盘较前收的最大涨幅")
     similar.add_argument("--fade-pos", type=float, default=0.5, help="收盘在日内区间的回落位置")
+    screen = studies.add_parser(
+        "j-screen",
+        help="截面：各标的最新可成交 K 线的 J 低于阈值（不是 J 下穿 0 的持有期）",
+    )
+    screen.add_argument("--dataset-id", type=int, required=True)
+    screen.add_argument("--threshold", type=float, default=13.0, help="保留 J 严格小于该值的证券，默认 13")
+    screen.add_argument("--n", type=int, default=9, help="KDJ 的 N")
+    screen.add_argument("--m1", type=int, default=3)
+    screen.add_argument("--m2", type=int, default=3)
+    screen.add_argument("--include-st", action="store_true", help="名单保留当前 is_st=1 的证券；默认剔除")
+    screen.add_argument("--include-bj", action="store_true", help="名单保留北交所；默认按 .BJ 或 exchange 剔除")
+    screen.add_argument("--include-etf", action="store_true", help="名单保留 ETF；默认剔除")
+    screen.add_argument("--out", default="", help="输出目录，默认 runs/research/j_screen_j_lt_<阈值>")
 
 
 def run_research_command(args: argparse.Namespace) -> None:
@@ -217,8 +231,24 @@ def run_research_command(args: argparse.Namespace) -> None:
             dataset = store.load(int(args.dataset_id))
         except KeyError as exc:
             raise SystemExit(str(exc)) from exc
-        symbol = to_exchange_symbol(args.symbol)
-        if args.study == "kdj":
+        if args.study == "j-screen":
+            try:
+                report, frames = run_j_screen(
+                    dataset,
+                    threshold=float(args.threshold),
+                    n=int(args.n),
+                    m1=int(args.m1),
+                    m2=int(args.m2),
+                    exclude_st=not bool(args.include_st),
+                    exclude_bj=not bool(args.include_bj),
+                    exclude_etf=not bool(args.include_etf),
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            tag = f"j_lt_{report['parameters']['threshold']:g}"
+            symbol = "截面"
+        elif args.study == "kdj":
+            symbol = to_exchange_symbol(args.symbol)
             report, frames = run_kdj(
                 dataset,
                 symbol,
@@ -229,6 +259,7 @@ def run_research_command(args: argparse.Namespace) -> None:
             )
             tag = "j_lt0"
         elif args.study == "similar-day":
+            symbol = to_exchange_symbol(args.symbol)
             anchor = as_date(args.anchor_date) if str(args.anchor_date or "").strip() else None
             try:
                 report, frames = run_similar_day(
@@ -250,22 +281,19 @@ def run_research_command(args: argparse.Namespace) -> None:
         if not out.is_absolute():
             out = Path.cwd() / out
         write_study(out, report, frames)
-        print(
-            json.dumps(
-                {
-                    "out": str(out),
-                    "study": report["study"],
-                    "symbol": report["symbol"],
-                    "rule": report["rule"],
-                    "n": report["n"],
-                    "fees_slippage": report["fees_slippage"],
-                    "adjustment": report["adjustment"],
-                    "disclaimer": report["disclaimer"],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload = {
+            "out": str(out),
+            "study": report["study"],
+            "symbol": report["symbol"],
+            "rule": report["rule"],
+            "n": report["n"],
+            "fees_slippage": report["fees_slippage"],
+            "adjustment": report["adjustment"],
+            "disclaimer": report["disclaimer"],
+        }
+        if report.get("study") == "j_screen":
+            payload["threshold"] = report["parameters"]["threshold"]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     finally:
         store.close()
 
@@ -277,6 +305,8 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 
 
 def _default_out(study: str, symbol: str, tag: str) -> Path:
+    if not symbol or symbol == "截面":
+        return runs_dir() / "research" / f"{study}_{tag}"
     safe = symbol.replace(".", "")
     return runs_dir() / "research" / f"{study}_{safe}_{tag}"
 

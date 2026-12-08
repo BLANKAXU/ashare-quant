@@ -1,4 +1,4 @@
-# 单票研究：KDJ 与相似日
+# 研究：KDJ、相似日与 J 截面
 
 只读本地 `DataStore`，不抓行情，不下单，也不调用选股回测引擎。数字是价格比的样本统计。
 
@@ -110,6 +110,37 @@ VERIFY_SIM_603226=runs/research/similar_day_603226 \
 - 为了让现成校验脚本能读，`pm05` 另写 `primary_pm05.next_day_stats`，`rally_fade` 另写 `PRIMARY_rally_fade.next_day_stats`。正式字段是 `primary`
 
 这些阈值写在命令和报告的 `parameters` 里。以前仓库外的一次性脚本没有进版本库，这里用上面的定义作为可以重跑的口径；要对照旧数字，用同一 `--out` 再跑校验。
+
+## J 水平截面（`j-screen`）
+
+在已经入库的数据集上做截面，不抓行情，不下单。它和上面的 `kdj` **不是同一件事**：`kdj` 统计 J 下穿 0 之后持有 N 日的收益；`j-screen` 只看每只证券**自己最新一根**可成交 K 线上的 J 是否低于阈值。
+
+```bash
+python -m ashare_quant.cli research j-screen \
+  --dataset-id 5 \
+  --threshold 13
+```
+
+`--threshold` 默认 `13`，条件是 **J < 阈值**（等于 13 不进入名单）。KDJ 仍是通达信口径，默认 N=9，M1=3，M2=3，J = 3K − 2D，只在未停牌且成交量大于 0 的 K 线上计算。价格用库内 OHLC 原值，不乘 `adj_factor`；来源为 `akshare` 时即未复权价。
+
+「当前」指该证券自己的最后一根可成交 K 线，**还不是**全市场对齐到同一个交易日。停牌更久的证券，日期可以比别人早。
+
+默认过滤：
+
+- 非 ST：`symbols.is_st` 为真的剔除。这个标志是入库时的当前快照，不是时点历史。标志缺失的证券也不进名单。
+- 非北交所：代码以 `.BJ` 结尾，或 `exchange` 为 `BJ` / `BSE` / 北京，都剔除。`--include-bj` 可保留。
+- 非 ETF：`asset_type=etf` 剔除。`--include-etf` 可保留。
+
+不传 `--out` 时写到 `runs/research/j_screen_j_lt_13/`（阈值不是 13 时，目录名里的数字跟着变）。
+
+文件：
+
+- `j_below.csv`：`symbol, name, exchange, asset_type, is_st, date, close, k, d, j`
+- `report.json` / `report.md`：`n` 是名单上的证券只数，不是交易笔数。同时写明未计入费用与滑点、复权口径，以及不构成投资建议。
+
+`make verify-research` 对的是单票 J 下穿 0 的账本，不覆盖这个截面。
+
+全市场名单怎么入库见 README 的 `--universe all`。
 
 ## 和回测引擎的差别
 
