@@ -10,6 +10,7 @@ from typing import Protocol
 import numpy as np
 import pandas as pd
 
+from ashare_quant.data.hist_sources import fetch_daily_hist
 from ashare_quant.models import BAR_COLUMNS, as_date, limit_price, round_tick
 from ashare_quant.paths import fixture_dir
 from ashare_quant.universe import is_beijing_symbol
@@ -469,22 +470,20 @@ class AkshareClient:
     """优先走新浪/腾讯日线，避开东方财富 push2 限流；财务与部分字段仍可能走东财。"""
 
     def stock_hist(self, code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
+        """新浪 → 腾讯 → 东财。不可用的表（空、缺列、收盘无效、腾讯单位识别不了）不会入库。"""
         ak = _ak()
         sina = _sina_symbol(code)
-        errors: list[str] = []
-        for label, call in (
-            ("sina", lambda: ak.stock_zh_a_hist_sina(symbol=sina, period="daily", start_date=start, end_date=end, adjust=adjust or "")),
-            ("tx", lambda: ak.stock_zh_a_hist_tx(symbol=sina, start_date=start, end_date=end, adjust=adjust or "")),
-            ("em", lambda: ak.stock_zh_a_hist_em(symbol=code.split(".")[0] if "." in code else code, period="daily", start_date=start, end_date=end, adjust=adjust or "")),
-        ):
-            try:
-                frame = call()
-                if frame is not None and not frame.empty:
-                    return frame
-                errors.append(f"{label}:empty")
-            except Exception as exc:  # 上游接口不稳，逐个降级
-                errors.append(f"{label}:{exc}")
-        raise RuntimeError("股票行情失败: " + " | ".join(errors))
+        digits = "".join(ch for ch in str(code) if ch.isdigit()).zfill(6)
+        adjust_text = adjust or ""
+        return fetch_daily_hist(
+            [
+                ("sina", lambda: ak.stock_zh_a_hist_sina(symbol=sina, period="daily", start_date=start, end_date=end, adjust=adjust_text)),
+                ("tx", lambda: ak.stock_zh_a_hist_tx(symbol=sina, start_date=start, end_date=end, adjust=adjust_text)),
+                ("em", lambda: ak.stock_zh_a_hist_em(symbol=digits, period="daily", start_date=start, end_date=end, adjust=adjust_text)),
+            ],
+            symbol=sina,
+            normalize_tx=adjust_text == "",
+        )
 
     def etf_hist(self, code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
         ak = _ak()
@@ -696,7 +695,10 @@ class AkshareProvider:
                 hfq = self.client.etf_hist(code, start_text, end_text, "hfq") if asset_type == "etf" else self.client.stock_hist(code, start_text, end_text, "hfq")
                 if raw is None or raw.empty:
                     raise RuntimeError("空行情")
+                hist_source = str(raw.attrs.get("hist_source") or "") if isinstance(raw, pd.DataFrame) else ""
                 mapped = map_ohlcv(raw)
+                if asset_type != "etf" and hist_source and hist_source != "sina":
+                    errors.append(f"{symbol} 未复权日线来自 {hist_source}（新浪不可用或未通过校验，已降级）")
                 hfq_mapped = map_ohlcv(hfq) if hfq is not None and not hfq.empty else pd.DataFrame()
                 factor = _adj_factor(mapped, hfq_mapped)
                 mapped["symbol"] = symbol

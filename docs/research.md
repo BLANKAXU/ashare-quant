@@ -142,6 +142,44 @@ python -m ashare_quant.cli research j-screen \
 
 全市场名单怎么入库见 README 的 `--universe all`。
 
+## 通达信日线交叉校验（`cross-check`）
+
+可选。用来核对一只股票最近若干根日线，尤其是最新一根的收盘，不写库，不下单，也不参与 `ingest`。
+
+依赖 PyPI 包 `tdxdata`（通达信 2026-09 新协议的第三方客户端）。安装：
+
+```bash
+python -m pip install -e ".[tdx]"
+```
+
+不安装时，`make test` 和默认入库照常。官方 TdxAiData 要商城 Key，这里不用。老的 pytdx / mootdx 协议本机取不到数，也不走那条。
+
+```bash
+python -m ashare_quant.cli research cross-check \
+  --symbol 688286.SH \
+  --dataset-id 6 \
+  --bars 10 \
+  --timeout 30
+```
+
+`--dataset-id` 对照本地库里该证券的全部 K 线（含成交量为 0 的占位行，这样能看出「收盘等于前收、量为 0」并不是当日真实行情）。`--akshare` 再拉同一窗口的 akshare 日线，顺序仍是新浪 → 腾讯 → 东财。两个都给就会各比一次。至少要有一个对照。
+
+stdout 是一份 JSON：
+
+| 字段 | 含义 |
+| --- | --- |
+| `status` | `ok` 重叠日期在容差内；`mismatch` 有字段超出容差；`unavailable` 没装包、超时、连不上、北交所、或没有有效日线 |
+| `exit_code` | `mismatch` 为 1，其余为 0 |
+| `latest_close` | 通达信最新一根的日期和收盘，以及每个对照在这一天的收盘、`placeholder`、`absent` |
+| `bars` | 通达信日线，成交量已是股 |
+| `volume_scale` | 固定 100（手 → 股） |
+
+容差：开高低收绝对差默认 0.02 元（`--price-tol`）；成交量允许最多 150 股或对照成交量的 0.2%（手取整）；成交额允许最多 500 元或 0.1%。
+
+`unavailable` 是软失败：进程退出码 0，不写库，也不因为通达信失败再去请求 akshare。对照里还没有最新交易日时，`latest_close.by_source.<源>.absent` 为 true，只要重叠的那些天对得上，`status` 仍是 `ok`。占位行如果价格或量和通达信不一致，则是 `mismatch`。
+
+局限：非官方接口，只适合研究；协议会变，单次常常要数秒到十几秒；北交所不支持；不要用它扫全市场；成交量一律按手换算，若将来某类证券不是手，会在成交量上对不上而报 mismatch，不会静默改入库。
+
 ## 和回测引擎的差别
 
 `backtest` / `demo` 会扣默认佣金、印花税和过户费，并按涨跌停、停牌、T+1 和成交量参与率拒单。这一节的研究命令不算这些。两边的收益率不能直接比。

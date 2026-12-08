@@ -67,6 +67,14 @@ python -m pip install -e ".[dev,ingest]"
 python -m pip install -e ".[qlib]"
 ```
 
+通达信新协议对照（`research cross-check`）另装可选依赖，**不要**装进默认环境，入库和 `make test` 都不导入它：
+
+```bash
+python -m pip install -e ".[tdx]"
+```
+
+这是 PyPI 上的 `tdxdata`（第三方逆向客户端），不是通达信商城的 TdxAiData，也不需要数据服务 Key。
+
 ## 测试、演示、界面
 
 ```bash
@@ -142,6 +150,8 @@ python -m ashare_quant.cli ingest \
 
 每次写入会更新 `data/store/manifests.json`（id、hash、symbols、n_bars）。
 
+股票日线按 **新浪 → 腾讯 → 东财** 降级，不把东财当首选。某一源给出空表、缺开高低收或成交额、收盘没有有效数字，或腾讯成交量单位无法识别时，这一源作废，改试下一个，避免把坏表写进库。腾讯侧只在**未复权**请求上用 `成交额 / (成交量 × 收盘)` 区分四种情况：手+元、股+元、手+万元、股+万元。手乘 100 成股，万元乘 10000 成元；已经是股和元的不再乘。识别不了就跳过腾讯。后复权收盘只用来算复权因子，不再按这个比值改成交量。未复权若不是新浪，入库警告里会写上来源（`tx` 或 `em`）。这些都是网页上的非官方接口，只适合研究抓取。
+
 抓取需要网络，而且上游接口会变。失败时命令会退出并写出原因，测试不会走这条路径。
 
 入库位置是 `data/store/`：`meta.sqlite` 加 `bars/dataset_id=*/year=*/bars.parquet`。
@@ -150,7 +160,7 @@ python -m ashare_quant.cli ingest \
 
 ## 研究：KDJ、相似日与 J 截面
 
-只读已经入库的日线，不访问网络，也不走下面的选股回测引擎。输出是样本统计或一份名单，不是持仓建议。
+KDJ、相似日和 J 截面只读已经入库的日线，不访问网络，也不走下面的选股回测引擎。输出是样本统计或一份名单，不是持仓建议。`cross-check` 是例外：它会联网对照通达信，但不写库。
 
 ```bash
 # J 下穿 0：下一交易日开盘买入，买入日为第 1 日，第 5 日收盘卖出
@@ -178,7 +188,27 @@ python -m ashare_quant.cli research j-screen \
   --threshold 13
 ```
 
-等价入口：`python -m ashare_quant.research kdj ...`，截面是 `python -m ashare_quant.research j-screen ...`。
+用已入库的行情，或再拉一次 akshare，对照通达信新协议最近日线（尤其是最新一根的收盘）。需要可选依赖 `tdxdata`。没装、超时或连不上时打印 `status=unavailable`，退出码 0，**不写库**，也不会因此去请求行情源。重叠日期对不上时退出码 1。
+
+```bash
+python -m pip install -e ".[tdx]"
+
+python -m ashare_quant.cli research cross-check \
+  --symbol 688286.SH \
+  --dataset-id 6 \
+  --bars 10 \
+  --timeout 30
+
+# 不读本地库，改用 akshare 日线（仍是新浪 → 腾讯 → 东财）对照同一窗口
+python -m ashare_quant.cli research cross-check \
+  --symbol 000001.SZ \
+  --akshare \
+  --bars 10
+```
+
+成交量按手 ×100 换成股后再比；成交额按元。北交所不支持。这不是全市场任务，也不调用东财风险警示板。详情和局限见 `docs/research.md`。
+
+等价入口：`python -m ashare_quant.research kdj ...`，截面是 `python -m ashare_quant.research j-screen ...`，对照是 `python -m ashare_quant.research cross-check ...`。
 
 单票研究写到 `runs/research/<研究>_<代码>_<规则>/`。J 截面默认写到 `runs/research/j_screen_j_lt_13/`，里面有 `j_below.csv`。报告里固定有四项：样本数 n（截面里 n 是名单只数，不是交易笔数）、未计入费用与滑点、复权口径（AKShare 来源为未复权 OHLC，其他来源只写库内原值）、以及「不构成投资建议」。规则、阈值和输出字段见 `docs/research.md`。
 

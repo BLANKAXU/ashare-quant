@@ -1,4 +1,4 @@
-"""`python -m ashare_quant.research kdj|similar-day|j-screen ...`"""
+"""`python -m ashare_quant.research kdj|similar-day|j-screen|cross-check ...`"""
 
 from __future__ import annotations
 

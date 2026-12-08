@@ -21,6 +21,8 @@ dependencies = [
 [project.optional-dependencies]
 ingest = ["akshare>=1.16.51"]
 qlib = ["pyqlib>=0.9.6"]
+# 只给 research cross-check。入库和默认测试不导入 tdxdata。
+tdx = ["tdxdata>=0.2.15"]
 dev = ["pytest>=8"]
 
 [project.scripts]
