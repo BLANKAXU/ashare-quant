@@ -261,6 +261,56 @@ def _price_block(symbol: str, close: float, *, suspend_last: bool = False) -> pd
     return _bars(rows, symbol=symbol)
 
 
+def _assert_j_screen_result_counts(markdown: str, report: dict) -> None:
+    """结果段以「- 扫描」开头的排除行列出 screen_counts.n_st_unknown。"""
+    counts = report["screen_counts"]
+    scan_lines = [line for line in markdown.splitlines() if line.startswith("- 扫描 ")]
+    assert scan_lines == [
+        "- 扫描 {n_scanned} 只，排除 ETF {etf}、北交所 {bj}、ST {st}、"
+        "ST 未知 {n_st_unknown}、J 缺失 {missing}、J 不低于阈值 {above}。".format(
+            n_scanned=counts["n_scanned"],
+            etf=counts["n_excluded_etf"],
+            bj=counts["n_excluded_bj"],
+            st=counts["n_excluded_st"],
+            n_st_unknown=counts["n_st_unknown"],
+            missing=counts["n_j_missing"],
+            above=counts["n_j_not_below"],
+        )
+    ]
+
+
+def test_j_screen_report_md_lists_nonzero_st_unknown():
+    from ashare_quant.research.disclosures import render_report_md
+
+    report = {
+        "study": "j_screen",
+        "title": "J 截面",
+        "disclaimer": "不构成投资建议",
+        "n": 1,
+        "sample_note": "",
+        "fees_slippage": "未计入费用与滑点",
+        "adjustment": "来源为 fixture",
+        "execution": "无",
+        "rule_text": "规则",
+        "dataset_id": 1,
+        "dataset_name": "fixture",
+        "dataset_source": "fixture",
+        "dataset_hash": "abc",
+        "primary": {"stats": {}},
+        "list_file": "j_below.csv",
+        "screen_counts": {
+            "n_scanned": 21,
+            "n_excluded_etf": 1,
+            "n_excluded_bj": 2,
+            "n_excluded_st": 3,
+            "n_st_unknown": 4,
+            "n_j_missing": 5,
+            "n_j_not_below": 6,
+        },
+    }
+    _assert_j_screen_result_counts(render_report_md(report), report)
+
+
 def test_j_screen_uses_each_symbols_latest_tradable_j():
     pieces = [
         _price_block("000001.SZ", 8.0),
@@ -316,6 +366,7 @@ def test_j_screen_uses_each_symbols_latest_tradable_j():
     assert "不构成投资建议" in markdown
     assert "未计入费用与滑点" in markdown
     assert "各自" in markdown or "自己的最后" in report["rule_text"]
+    _assert_j_screen_result_counts(markdown, report)
 
 
 def test_cli_j_screen_writes_list_and_disclosures(tmp_path, monkeypatch, capsys):
@@ -365,6 +416,7 @@ def test_cli_j_screen_writes_list_and_disclosures(tmp_path, monkeypatch, capsys)
     _assert_disclosures(report, markdown, source="fixture")
     assert report["study"] == "j_screen"
     assert "下穿" in markdown
+    _assert_j_screen_result_counts(markdown, report)
 
     parser = build_parser()
     args = parser.parse_args(["research", "j-screen", "--dataset-id", "3"])
