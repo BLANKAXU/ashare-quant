@@ -43,6 +43,8 @@ echo $?   # 任一 FAIL → 非零；全 SKIP/PASS 无 FAIL → 0（全 SKIP 会
 
 可选环境变量：`VERIFY_KDJ_DIR`、`VERIFY_SIM_301191`、`VERIFY_SIM_603226`、`VERIFY_OUT`。
 
+研究本身在仓内重跑，见 `docs/research.md`（`python -m ashare_quant.cli research`）。把 `--out` 指到上面的目录后，本套件可以复核新产物。
+
 ## 退出码
 
 - **FAIL 存在** → 非 0

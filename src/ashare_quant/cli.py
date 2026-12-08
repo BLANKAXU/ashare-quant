@@ -1,4 +1,4 @@
-"""命令行：生成夹具、离线演示、真实行情入库、本地回测。"""
+"""命令行：生成夹具、离线演示、真实行情入库、单票研究、本地回测。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,22 @@ from ashare_quant.data.store import DataStore
 from ashare_quant.experiment import run_demo, run_from_dataset
 from ashare_quant.models import as_date
 from ashare_quant.paths import fixture_dir, runs_dir, store_dir
+from ashare_quant.research.service import add_research_parser, run_research_command
 from ashare_quant.sample_data import write_fixture_bundle
+
+
+def resolve_ingest_index_code(index_code: str | None, universe: str | None) -> str | None:
+    """单票入库不附带指数成分快照。
+
+    只有显式传入 index_code，或 ``universe=hs300`` 且没写代码时，才返回指数代码。
+    空字符串和空白都视为不拉成分，避免把沪深300当前样本写进单票数据集。
+    """
+    code = "" if index_code is None else str(index_code).strip()
+    if code:
+        return code
+    if (universe or "").strip() == "hs300":
+        return "000300.SH"
+    return None
 
 
 DATA_LIMITATIONS_NOTE = (
@@ -138,6 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     backtest = sub.add_parser("backtest", help="只读本地数据集做选股回测，不访问网络")
     backtest.add_argument("--dataset-id", type=int, required=True)
     _add_backtest_args(backtest)
+    add_research_parser(sub)
     return parser
 
 
@@ -219,10 +235,8 @@ def main(argv: list[str] | None = None) -> None:
             append_id = int(args.append_dataset_id or 0)
             if getattr(args, "as_new_dataset", False):
                 append_id = 0
-            # 单票默认不拉成分；universe=hs300 且未显式传 index-code 时用 000300.SH
-            index_code = (args.index_code or "").strip()
-            if not index_code and args.universe == "hs300":
-                index_code = "000300.SH"
+            # 单票默认不拉成分；只有显式 --index-code 或 --universe hs300 才快照成分
+            index_code = resolve_ingest_index_code(args.index_code, args.universe)
             symbols = _resolve_symbols(args, provider)
             if not symbols:
                 raise SystemExit("AKShare 入库需要 --symbols 或 --universe")
@@ -345,6 +359,12 @@ def main(argv: list[str] | None = None) -> None:
             )
         finally:
             store.close()
+        return
+    if args.command == "research":
+        try:
+            run_research_command(args)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         return
 
     raise SystemExit(f"未知命令 {args.command}")

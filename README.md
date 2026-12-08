@@ -127,6 +127,34 @@ python -m ashare_quant.cli ingest \
 
 研究结论复核见 `docs/verify-research.md` 与 `scripts/verification/`。
 
+## 单票研究：KDJ 与相似日
+
+只读已经入库的日线，不访问网络，也不走下面的选股回测引擎。输出是样本统计，不是持仓建议。
+
+```bash
+# J 下穿 0：下一交易日开盘买入，买入日为第 1 日，第 5 日收盘卖出
+python -m ashare_quant.cli research kdj \
+  --dataset-id 5 \
+  --symbol 301191.SZ \
+  --hold-days 5
+
+# 窄幅日：|收盘/前收-1| <= 0.5%，看下一根 K 线收盘收益
+python -m ashare_quant.cli research similar-day \
+  --dataset-id 4 \
+  --symbol 603226.SH \
+  --rule pm05
+
+# 冲高回落：盘中较前收至少 +3%，收盘较前收不超过 +1%，收盘落在日内区间下半
+python -m ashare_quant.cli research similar-day \
+  --dataset-id 5 \
+  --symbol 301191.SZ \
+  --rule rally_fade
+```
+
+等价入口：`python -m ashare_quant.research kdj ...`。
+
+每次都会在 `runs/research/<研究>_<代码>_<规则>/` 写下 `report.md`、`report.json` 和明细 CSV。报告里固定有四项：样本数 n、未计入费用与滑点、复权口径（AKShare 来源为未复权 OHLC，其他来源只写库内原值）、以及「不构成投资建议」。规则、阈值和输出字段见 `docs/research.md`。
+
 ## A 股假设
 
 这些都是代码里的行为，不是注释。
@@ -221,12 +249,13 @@ src/ashare_quant/
   qlib_adapter.py  可选 Qlib 导出
   gateway.py       拒绝报单的未来接口
   experiment.py    把一次运行钉死
+  research/        单票 KDJ 与相似日（统一报告）
   sample_data.py   合成夹具
   ui/app.py        Streamlit
 scripts/verification/  研究结论第二路径复核（make verify-research）
 fixtures/          离线 CSV
 tests/             不访问网络
-docs/              补充说明
+docs/              补充说明，含 research.md
 ```
 
 ## 已知限制
@@ -236,6 +265,7 @@ docs/              补充说明
 - 科创板买入被简化成 200 股的整数倍。
 - 回测没有盘口队列，只有日线高低价和成交量上限。
 - 等权参照不含费用、也不模拟涨跌停，不能当成可交易基准或超额收益。
+- 单票 KDJ / 相似日不走回测引擎：不扣费用、不模拟滑点，也不把涨跌停和 T+1 成交失败算进去。报告里的 n 是价格比样本数。
 - 夹具日历去掉了周末和 2023 年一部分节假日，不是交易所官方日历。实盘研究应换数据源的交易日历。
 
 ## 许可
