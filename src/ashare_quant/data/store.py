@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -183,7 +184,9 @@ class DataStore:
         self._write_bars(dataset_id, bars)
         self._write_fundamentals(dataset_id, fundamentals)
         self._conn.commit()
-        return self.load(dataset_id)
+        dataset = self.load(dataset_id)
+        self.write_manifest(dataset.id)
+        return dataset
 
 
     def extend(
@@ -254,7 +257,64 @@ class DataStore:
             (digest, note_value, dataset_id),
         )
         self._conn.commit()
-        return self.load(dataset_id)
+        dataset = self.load(dataset_id)
+        self.write_manifest(dataset.id)
+        return dataset
+
+    def write_manifest(self, dataset_id: int | None = None) -> Path:
+        """导出简单 manifest（id/hash/symbols/n_bars），便于审计；不入库行情本身。
+
+        写 store 根目录 ``manifests.json``（全量摘要），并写
+        ``manifests/dataset_<id>.json``（单库详情）。``dataset_id`` 仅用于
+        优先刷新该库；全量摘要仍按 list_datasets 重建。
+        """
+
+        def _entry(did: int) -> dict:
+            cov = self.coverage(int(did))
+            dataset = self.load(int(did))
+            symbols = (
+                sorted(str(s) for s in dataset.symbols["symbol"].astype(str).tolist())
+                if len(dataset.symbols)
+                else []
+            )
+            return {
+                "id": int(did),
+                "name": cov.get("name") or dataset.name,
+                "source": cov.get("source") or dataset.source,
+                "content_hash": dataset.content_hash,
+                "symbols": symbols,
+                "n_symbols": int(cov.get("n_symbols") or len(symbols)),
+                "n_bars": int(cov.get("n_bars") or 0),
+                "start": cov.get("start"),
+                "end": cov.get("end"),
+                "n_calendar": int(cov.get("n_calendar") or 0),
+                "n_constituents": int(cov.get("n_constituents") or 0),
+                "note": cov.get("note"),
+            }
+
+        per_dir = self.root / "manifests"
+        per_dir.mkdir(parents=True, exist_ok=True)
+        # 先刷新调用方关心的 id（若给了）
+        if dataset_id is not None:
+            entry = _entry(int(dataset_id))
+            (per_dir / f"dataset_{int(dataset_id)}.json").write_text(
+                json.dumps(entry, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        all_rows = []
+        for item in self.list_datasets():
+            did = int(item["id"])
+            entry = _entry(did)
+            (per_dir / f"dataset_{did}.json").write_text(
+                json.dumps(entry, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            all_rows.append(entry)
+        payload = {
+            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "datasets": all_rows,
+        }
+        out = self.root / "manifests.json"
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return out
 
     def missing_range(self, dataset_id: int, start, end) -> tuple:
         """返回相对本地行情覆盖仍缺的闭区间；已覆盖则 (None, None)。

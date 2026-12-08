@@ -70,9 +70,10 @@ python -m pip install -e ".[qlib]"
 ## 测试、演示、界面
 
 ```bash
-make test          # 离线 pytest，不访问 AKShare
-make demo          # 用合成夹具跑完选股、回测并写报告
-make ui            # 打开本机界面 http://127.0.0.1:8501
+make test             # 离线 pytest，不访问 AKShare
+make demo             # 用合成夹具跑完选股、回测并写报告
+make ui               # 打开本机界面 http://127.0.0.1:8501
+make verify-research  # 研究结论第二路径复核（缺产物则 SKIP，不假装通过）
 ```
 
 等价命令：
@@ -90,17 +91,41 @@ streamlit run src/ashare_quant/ui/app.py --server.address 127.0.0.1 --server.por
 ## 用 AKShare 抓数
 
 ```bash
+# 单票：默认不附带 ETF，也不拉指数成分快照
 python -m ashare_quant.cli ingest \
   --source akshare \
-  --symbols 000001.SZ,510300.SH \
+  --symbols 301191.SZ \
+  --start 2022-01-01 \
+  --end 2026-12-07 \
+  --name akshare-301191-full
+
+# 需要 ETF 或成分时请显式传入
+python -m ashare_quant.cli ingest \
+  --source akshare \
+  --symbols 000001.SZ \
+  --etfs 510300.SH,510500.SH \
+  --index-code 000300.SH \
   --start 2024-01-01 \
-  --end 2024-06-28 \
-  --index-code 000300.SH
+  --end 2024-06-28
+
+# 增量：已覆盖区间会 already_covered（不改 hash）；可用 --as-new-dataset 强制写新 id
+python -m ashare_quant.cli ingest \
+  --source akshare \
+  --symbols 301191.SZ \
+  --start 2022-01-01 \
+  --end 2026-12-08 \
+  --append-dataset-id 5
 ```
+
+`--etfs` **默认空**，仅 `--symbols` / `--append-dataset-id` 时不会静默并入 ETF。
+`--index-code` **默认空**（单票不拉成分）；`--universe hs300` 且未传时自动用 `000300.SH`。
+每次写入会更新 `data/store/manifests.json`（id、hash、symbols、n_bars）。
 
 抓取需要网络，而且上游接口会变。失败时命令会退出并写出原因，测试不会走这条路径。
 
 入库位置是 `data/store/`：`meta.sqlite` 加 `bars/dataset_id=*/year=*/bars.parquet`。
+
+研究结论复核见 `docs/verify-research.md` 与 `scripts/verification/`。
 
 ## A 股假设
 
@@ -198,8 +223,10 @@ src/ashare_quant/
   experiment.py    把一次运行钉死
   sample_data.py   合成夹具
   ui/app.py        Streamlit
+scripts/verification/  研究结论第二路径复核（make verify-research）
 fixtures/          离线 CSV
 tests/             不访问网络
+docs/              补充说明
 ```
 
 ## 已知限制

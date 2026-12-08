@@ -96,7 +96,8 @@ def _resolve_symbols(args: argparse.Namespace, provider: AkshareProvider) -> lis
     return normalized
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """构建 CLI 参数解析器（供 main 与单测共用）。"""
     parser = argparse.ArgumentParser(description="A股日频量化研究。仅回测，不下单。")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -110,13 +111,26 @@ def main(argv: list[str] | None = None) -> None:
     ingest.add_argument("--source", choices=["fixture", "akshare"], required=True)
     ingest.add_argument("--symbols", default="", help="逗号分隔，例如 000001.SZ,510300.SH")
     ingest.add_argument("--universe", default="", choices=["", "hs300"], help="自动加入沪深300当前成分")
-    ingest.add_argument("--etfs", default="510300.SH,510500.SH,159915.SZ", help="额外 ETF，逗号分隔")
+    ingest.add_argument(
+        "--etfs",
+        default="",
+        help="额外 ETF，逗号分隔；默认空。不会在仅 --symbols / --append-dataset-id 时静默附带 ETF",
+    )
     ingest.add_argument("--start", default="2024-01-01")
     ingest.add_argument("--end", default="2024-06-28")
-    ingest.add_argument("--index-code", default="000300.SH")
+    ingest.add_argument(
+        "--index-code",
+        default="",
+        help="成分指数代码；默认空（单票不拉成分快照）。研究沪深300时请显式传 000300.SH；--universe hs300 时若省略则自动用 000300.SH",
+    )
     ingest.add_argument("--no-fundamentals", action="store_true")
     ingest.add_argument("--no-splits", action="store_true", help="跳过分红送转表，加快抓取；split_ratio 默认为 1")
     ingest.add_argument("--append-dataset-id", type=int, default=0, help="增量合并到已有数据集，只补缺失区间")
+    ingest.add_argument(
+        "--as-new-dataset",
+        action="store_true",
+        help="即使给了 --append-dataset-id 也写入新 dataset id（保留原数据集不改 hash）",
+    )
     ingest.add_argument("--name", default="", help="新数据集名称")
 
     datasets = sub.add_parser("datasets", help="列出本地已入库数据集")
@@ -124,7 +138,11 @@ def main(argv: list[str] | None = None) -> None:
     backtest = sub.add_parser("backtest", help="只读本地数据集做选股回测，不访问网络")
     backtest.add_argument("--dataset-id", type=int, required=True)
     _add_backtest_args(backtest)
+    return parser
 
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "build-fixtures":
         write_fixture_bundle(fixture_dir(), seed=args.seed)
@@ -191,13 +209,20 @@ def main(argv: list[str] | None = None) -> None:
                 from ashare_quant.experiment import prepare_dataset
 
                 dataset = prepare_dataset(store)
-                print(json.dumps({"dataset_id": dataset.id, "hash": dataset.content_hash, "source": dataset.source}, ensure_ascii=False))
+                manifest_path = store.write_manifest(dataset.id)
+                print(json.dumps({"dataset_id": dataset.id, "hash": dataset.content_hash, "source": dataset.source, "manifest": str(manifest_path)}, ensure_ascii=False))
                 return
 
             provider = AkshareProvider()
             start = as_date(args.start) or date(2024, 1, 1)
             end = as_date(args.end) or date(2024, 6, 28)
             append_id = int(args.append_dataset_id or 0)
+            if getattr(args, "as_new_dataset", False):
+                append_id = 0
+            # 单票默认不拉成分；universe=hs300 且未显式传 index-code 时用 000300.SH
+            index_code = (args.index_code or "").strip()
+            if not index_code and args.universe == "hs300":
+                index_code = "000300.SH"
             symbols = _resolve_symbols(args, provider)
             if not symbols:
                 raise SystemExit("AKShare 入库需要 --symbols 或 --universe")
@@ -242,7 +267,7 @@ def main(argv: list[str] | None = None) -> None:
                     symbols,
                     fetch_start,
                     fetch_end,
-                    index_code=args.index_code or None,
+                    index_code=index_code or None,
                     with_fundamentals=not args.no_fundamentals,
                     with_splits=not args.no_splits,
                 )
@@ -270,6 +295,13 @@ def main(argv: list[str] | None = None) -> None:
                     print(" -", item)
             note = DATA_LIMITATIONS_NOTE + f" 抓取耗时 {elapsed}s。"
             if append_id:
+                sym_list = sorted({str(s) for s in bundle.symbols["symbol"].astype(str).tolist()}) if len(bundle.symbols) else []
+                audit = (
+                    f" [append audit] range={fetch_start}..{fetch_end} "
+                    f"symbols={','.join(sym_list[:20])}{'...' if len(sym_list) > 20 else ''} "
+                    f"n_bars={len(bundle.bars)} etfs_arg={args.etfs!r} index_code={index_code!r}."
+                )
+                note = note + audit
                 dataset = store.extend(
                     append_id,
                     bars=bundle.bars,
@@ -293,6 +325,7 @@ def main(argv: list[str] | None = None) -> None:
                     note=note,
                 )
                 mode = "full"
+            manifest_path = store.write_manifest(dataset.id)
             cov = store.coverage(dataset.id)
             print(
                 json.dumps(
@@ -303,6 +336,9 @@ def main(argv: list[str] | None = None) -> None:
                         "mode": mode,
                         "fetch_elapsed_sec": elapsed,
                         "coverage": cov,
+                        "manifest": str(manifest_path),
+                        "index_code": index_code or None,
+                        "etfs": args.etfs or "",
                     },
                     ensure_ascii=False,
                 )
