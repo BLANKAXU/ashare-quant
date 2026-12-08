@@ -38,6 +38,8 @@ DATA_LIMITATIONS_NOTE = (
     "退市后按最后收盘价冻结可能低估损失；"
     "公司行为来自公开分红送转表，缺表时 split_ratio=1；"
     "交易日历来自新浪。"
+    "股票日线按新浪、腾讯、东财依次尝试；空表、缺列、收盘无效或腾讯成交量单位无法识别时不用该源。"
+    "腾讯未复权「手」×100 为股、「万元」×10000 为元，已经是股和元的不再乘；后复权不再按收盘判断单位。"
 )
 
 
@@ -294,6 +296,7 @@ def main(argv: list[str] | None = None) -> None:
                     return
 
             print(f"准备抓取 {len(symbols)} 只证券，{fetch_start} .. {fetch_end}")
+            print("股票日线：新浪 → 腾讯 → 东财。单位识别不了的腾讯结果会跳过，不写入库。")
             if args.universe == "all":
                 print(A_SHARE_UNIVERSE_NOTE)
             print(ST_SNAPSHOT_NOTE)

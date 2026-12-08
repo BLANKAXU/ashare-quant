@@ -23,6 +23,7 @@ from ashare_quant.research.disclosures import (
 from ashare_quant.research.j_screen import run_j_screen
 from ashare_quant.research.kdj import attach_kdj, holding_trades, j_cross_below_zero, series_frame
 from ashare_quant.research.similar import screen_pm05, screen_rally_fade
+from ashare_quant.research.tdx_check import run_cross_check_command
 
 # 历史校验脚本按这些键读 report.json。正式字段仍是 primary.stats。
 LEGACY_SIMILAR_KEYS = {
@@ -188,10 +189,11 @@ def write_study(out: Path, report: dict, frames: dict[str, pd.DataFrame]) -> Pat
 def add_research_parser(subparsers: argparse._SubParsersAction) -> None:
     research = subparsers.add_parser(
         "research",
-        help="KDJ、相似日或 J 截面（只读本地库，不下单）",
+        help="KDJ、相似日、J 截面，或可选的 tdxdata 日线交叉校验",
         description=(
             "研究统计，不构成投资建议。费用与滑点不建模。"
             "价格用库内 OHLC 原值，不乘 adj_factor；AKShare 来源即未复权价。"
+            "cross-check 会联网，且依赖可选包 tdxdata；没装或连不上只报告 unavailable，不写库。"
         ),
     )
     studies = research.add_subparsers(dest="study", required=True)
@@ -222,9 +224,22 @@ def add_research_parser(subparsers: argparse._SubParsersAction) -> None:
     screen.add_argument("--include-bj", action="store_true", help="名单保留北交所；默认按 .BJ 或 exchange 剔除")
     screen.add_argument("--include-etf", action="store_true", help="名单保留 ETF；默认剔除")
     screen.add_argument("--out", default="", help="输出目录，默认 runs/research/j_screen_j_lt_<阈值>")
+    cross = studies.add_parser(
+        "cross-check",
+        help="用可选 tdxdata 核对最近日线（尤其最新收盘）；不写库",
+    )
+    cross.add_argument("--symbol", required=True, help="如 688286.SH；不带后缀时按代码前缀补交易所")
+    cross.add_argument("--dataset-id", type=int, default=0, help="与本地库对照；0 表示不用库")
+    cross.add_argument("--bars", type=int, default=10, help="向通达信要最近多少根日线")
+    cross.add_argument("--timeout", type=float, default=30, help="通达信连接加取数的秒数上限")
+    cross.add_argument("--akshare", action="store_true", help="再用 akshare 日线（新浪→腾讯→东财）对照同一窗口")
+    cross.add_argument("--price-tol", type=float, default=0.02, help="开高低收绝对误差，默认 0.02 元")
 
 
 def run_research_command(args: argparse.Namespace) -> None:
+    if args.study == "cross-check":
+        run_cross_check_command(args)
+        return
     store = DataStore(store_dir())
     try:
         try:
