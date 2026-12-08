@@ -164,6 +164,23 @@ def render_report_md(report: dict) -> str:
         lines.append("没有计入样本的记录。上面的 n = 0 就是样本量，不是省略。")
     else:
         lines.extend(_stats_lines(stats))
+    if report.get("study") == "j_screen":
+        lines.append("- 这是各标的自己的最后一根可成交 K 线上的 J 水平过滤，不是 J 下穿 0 之后的持有期统计。")
+        lines.append("- 各标的使用各自的最后一根可成交 K 线，日期可以不同，还没有对齐到同一个交易日。")
+        counts = report.get("screen_counts") or {}
+        if counts:
+            lines.append(
+                "- 扫描 {n_scanned} 只，排除 ETF {etf}、北交所 {bj}、ST {st}、"
+                "J 缺失 {missing}、J 不低于阈值 {above}。".format(
+                    n_scanned=counts.get("n_scanned", 0),
+                    etf=counts.get("n_excluded_etf", 0),
+                    bj=counts.get("n_excluded_bj", 0),
+                    st=counts.get("n_excluded_st", 0),
+                    missing=counts.get("n_j_missing", 0),
+                    above=counts.get("n_j_not_below", 0),
+                )
+            )
+        lines.append(f"- 名单文件：{report.get('list_file') or 'j_below.csv'}")
     lines.append("")
     lines.append("研究工具，非投资建议。")
     lines.append("")

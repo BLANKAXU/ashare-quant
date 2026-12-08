@@ -59,7 +59,7 @@ python -m pip install -U pip
 python -m pip install -e ".[dev,ingest]"
 ```
 
-`ingest` 额外安装 AKShare，用来抓真实行情。只跑测试和夹具演示时，`.[dev]` 也够。
+`ingest` 额外安装 AKShare（`>=1.16.51`），用来抓真实行情。1.16.51 起风险警示板会分页取全，更早的版本可能只返回 100 只 ST。只跑测试和夹具演示时，`.[dev]` 也够。这是免费的 AKShare 路径，不接入付费数据源。
 
 可选的 Qlib 研究接口很重（含 MLflow、Jupyter、以及已停止维护的 Gym），不要装进默认环境，除非你需要它：
 
@@ -119,6 +119,27 @@ python -m ashare_quant.cli ingest \
 
 `--etfs` **默认空**，仅 `--symbols` / `--append-dataset-id` 时不会静默并入 ETF。
 `--index-code` **默认空**（单票不拉成分）；`--universe hs300` 且未传时自动用 `000300.SH`。
+
+全部 A 股（筛选用的股票池，不是 ETF）用 `--universe all`。名单来自免费接口 `stock_info_a_code_name`：上交所主板 A 股、科创板、深交所 A 股列表里**当前在市**的股票。
+
+- 不含 ETF，也不含 B 股。代码前缀 `15/16/18/51/56/58` 即使混进来也会按 ETF 丢掉。
+- 不含已退市。退市公司在 `stock_info_sh_delist` / `stock_info_sz_delist`，这条路径不调用。
+- 默认不含北交所（`.BJ`，或 `exchange` 为 `BJ` / `BSE` / 北京）。要纳入时加 `--include-bj`。
+- 随后会按名单逐只抓日线，全市场很慢。研究筛选可以加 `--no-fundamentals --no-splits`。抓失败的代码不会进库，所以库里的证券数可能少于交易所挂牌数。
+
+```bash
+python -m ashare_quant.cli ingest \
+  --source akshare \
+  --universe all \
+  --start 2024-01-01 \
+  --end 2024-06-28 \
+  --no-fundamentals \
+  --no-splits \
+  --name a-share-screening
+```
+
+每次 AKShare 入库都会拉当前风险警示板 `stock_zh_a_st_em`，写入 `symbols.is_st`（在名单上为 1，否则为 0）。这是**抓取当天的快照**，不是逐日时点 ST；接口失败会中止，不会把全部 `is_st` 写成 0。空名单会在警告里说明。这张表是沪深风险警示，不含北交所。`is_st` **不改写**历史涨跌停，涨跌幅仍只按板块。
+
 每次写入会更新 `data/store/manifests.json`（id、hash、symbols、n_bars）。
 
 抓取需要网络，而且上游接口会变。失败时命令会退出并写出原因，测试不会走这条路径。
@@ -127,9 +148,9 @@ python -m ashare_quant.cli ingest \
 
 研究结论复核见 `docs/verify-research.md` 与 `scripts/verification/`。
 
-## 单票研究：KDJ 与相似日
+## 研究：KDJ、相似日与 J 截面
 
-只读已经入库的日线，不访问网络，也不走下面的选股回测引擎。输出是样本统计，不是持仓建议。
+只读已经入库的日线，不访问网络，也不走下面的选股回测引擎。输出是样本统计或一份名单，不是持仓建议。
 
 ```bash
 # J 下穿 0：下一交易日开盘买入，买入日为第 1 日，第 5 日收盘卖出
@@ -149,11 +170,17 @@ python -m ashare_quant.cli research similar-day \
   --dataset-id 5 \
   --symbol 301191.SZ \
   --rule rally_fade
+
+# J 水平截面：每只证券用自己最新一根可成交 K 线的 J，保留 J < 13
+# 不是上面的「J 下穿 0 再持有」；默认去掉 ST、北交所和 ETF
+python -m ashare_quant.cli research j-screen \
+  --dataset-id 5 \
+  --threshold 13
 ```
 
-等价入口：`python -m ashare_quant.research kdj ...`。
+等价入口：`python -m ashare_quant.research kdj ...`，截面是 `python -m ashare_quant.research j-screen ...`。
 
-每次都会在 `runs/research/<研究>_<代码>_<规则>/` 写下 `report.md`、`report.json` 和明细 CSV。报告里固定有四项：样本数 n、未计入费用与滑点、复权口径（AKShare 来源为未复权 OHLC，其他来源只写库内原值）、以及「不构成投资建议」。规则、阈值和输出字段见 `docs/research.md`。
+单票研究写到 `runs/research/<研究>_<代码>_<规则>/`。J 截面默认写到 `runs/research/j_screen_j_lt_13/`，里面有 `j_below.csv`。报告里固定有四项：样本数 n（截面里 n 是名单只数，不是交易笔数）、未计入费用与滑点、复权口径（AKShare 来源为未复权 OHLC，其他来源只写库内原值）、以及「不构成投资建议」。规则、阈值和输出字段见 `docs/research.md`。
 
 ## A 股假设
 
@@ -180,7 +207,7 @@ python -m ashare_quant.cli research similar-day \
 
 信号日停牌的证券不参与打分。成分调整在下一次调仓日生效。
 
-板块涨跌幅按代码前缀：主板 10%，创业板/科创板 20%，北交所 30%，ETF 10%。**不用当前名称里的 ST 去改写历史涨跌停**，因为那不是时点信息。历史 ST 需要单独的时点表；夹具里的 ST 样本是显式写入 5% 涨跌停的。
+板块涨跌幅按代码前缀：主板 10%，创业板/科创板 20%，北交所 30%，ETF 10%。**不用当前 `is_st` 或名称里的 ST 去改写历史涨跌停**，因为那不是时点信息。`is_st` 只记录入库时的风险警示板快照。历史 ST 需要单独的时点表；夹具里的 ST 样本是显式写入 5% 涨跌停的。
 
 除权除息日的涨跌停用未复权除权参考价。复权因子不变时，参考价是前一交易日的未复权收盘价；因子跳变时，参考价是前收乘以前因子再除以当因子，并四舍五入到分。涨跌停价缺失时不成交。送转股数仍然必须有 `split_ratio`。AKShare 路径默认 `split_ratio=1`，除权日的股数不会自动改对。
 
@@ -249,7 +276,7 @@ src/ashare_quant/
   qlib_adapter.py  可选 Qlib 导出
   gateway.py       拒绝报单的未来接口
   experiment.py    把一次运行钉死
-  research/        单票 KDJ 与相似日（统一报告）
+  research/        KDJ、相似日，以及 J 水平截面（统一报告）
   sample_data.py   合成夹具
   ui/app.py        Streamlit
 scripts/verification/  研究结论第二路径复核（make verify-research）
@@ -260,12 +287,13 @@ docs/              补充说明，含 research.md
 
 ## 已知限制
 
-- 没有真实的历史 ST、停牌原因和完整公司行为。除权日涨跌停会随复权因子跳变重算，但 AKShare 不提供送转比例，股数仍可能不准。
+- `symbols.is_st` 是入库当日 AKShare 风险警示板的快照，没有逐日时点 ST，也不含北交所 ST。除权日涨跌停会随复权因子跳变重算，但 AKShare 不提供送转比例，股数仍可能不准。停牌原因和完整公司行为仍然没有。
 - 退市持仓冻结在最后收盘价，可能偏乐观。
 - 科创板买入被简化成 200 股的整数倍。
 - 回测没有盘口队列，只有日线高低价和成交量上限。
 - 等权参照不含费用、也不模拟涨跌停，不能当成可交易基准或超额收益。
 - 单票 KDJ / 相似日不走回测引擎：不扣费用、不模拟滑点，也不把涨跌停和 T+1 成交失败算进去。报告里的 n 是价格比样本数。
+- `j-screen` 的 n 是 J 低于阈值的证券只数。每只证券用自己最后一根可成交 K 线，日期还没有对齐到同一天。费用和滑点不建模。
 - 夹具日历去掉了周末和 2023 年一部分节假日，不是交易所官方日历。实盘研究应换数据源的交易日历。
 
 ## 许可

@@ -12,6 +12,25 @@ import pandas as pd
 
 from ashare_quant.models import BAR_COLUMNS, as_date, limit_price, round_tick
 from ashare_quant.paths import fixture_dir
+from ashare_quant.universe import is_beijing_symbol
+
+
+# 免费 AKShare 路径，不接付费行情。CLI 入库时会打印这两段。
+A_SHARE_UNIVERSE_NOTE = (
+    "全部A股使用 AKShare stock_info_a_code_name：当前在市的上交所主板 A 股、科创板和深交所 A 股列表。"
+    "这是股票名单，不含 ETF、不含 B 股。"
+    "不含已退市：退市公司在 stock_info_sh_delist / stock_info_sz_delist，本路径不调用。"
+    "默认排除北交所（代码 .BJ，或 exchange 为 BJ/BSE/北京）；--include-bj 才纳入。"
+    "代码前缀 15/16/18/51/56/58 即使混进名单也按 ETF 剔除。"
+)
+
+ST_SNAPSHOT_NOTE = (
+    "symbols.is_st 来自 AKShare stock_zh_a_st_em（东方财富沪深风险警示板）的当前快照，"
+    "不是时点 ST 历史；某日是否曾经 ST 以后再做。"
+    "这张表的范围是沪深风险警示，不含北交所。"
+    "名单为空或接口失败时不会静默把全部 is_st 写成 0：失败会中止入库，空名单会写入警告。"
+    "is_st 不改写历史涨跌停，涨跌幅仍只按代码板块。"
+)
 
 
 class MarketDataClient(Protocol):
@@ -100,6 +119,82 @@ def map_ohlcv(raw: pd.DataFrame) -> pd.DataFrame:
     frame["volume"] = shares
     frame.attrs["volume_unit"] = unit
     return frame
+
+
+def map_a_share_codes(raw: pd.DataFrame) -> pd.DataFrame:
+    """把 AKShare 的代码/简称表规范成 symbol、name。不在这里剔除 ETF 或北交所。"""
+    columns = ["symbol", "name"]
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=columns)
+    code_col = _pick(raw, "code", "证券代码", "代码", "A股代码", "symbol")
+    if code_col is None:
+        raise ValueError(f"A股名单无法识别代码列，实际列: {list(raw.columns)}")
+    name_col = _pick(raw, "name", "证券简称", "名称", "A股简称")
+    rows = []
+    seen: set[str] = set()
+    for record in raw.to_dict("records"):
+        raw_code = record.get(code_col)
+        if raw_code is None or _isna(raw_code):
+            continue
+        text = str(raw_code).strip()
+        if text == "" or text.lower() in {"nan", "none"}:
+            continue
+        symbol = to_exchange_symbol(text)
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        name = ""
+        if name_col is not None and not _isna(record.get(name_col)):
+            name = str(record.get(name_col) or "").strip()
+        rows.append({"symbol": symbol, "name": name or symbol})
+    return pd.DataFrame(rows, columns=columns)
+
+
+def select_screening_universe(frame: pd.DataFrame, *, include_bj: bool = False) -> pd.DataFrame:
+    """全部 A 股筛选池：股票。默认去掉北交所和 ETF。
+
+    不把退市股补进来。调用方应传入当前在市名单（``stock_info_a_code_name``）。
+    """
+    columns = ["symbol", "name"]
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=columns)
+    out = frame.copy()
+    if "symbol" not in out.columns:
+        raise ValueError(f"筛选池缺少 symbol，实际列: {list(out.columns)}")
+    if "name" not in out.columns:
+        out["name"] = out["symbol"]
+    out["symbol"] = out["symbol"].map(lambda value: to_exchange_symbol(str(value)))
+    out["name"] = out["name"].fillna("").astype(str)
+    out = out[out["symbol"].map(infer_asset_type) != "etf"]
+    if not include_bj:
+        if "exchange" in out.columns:
+            keep = [
+                not is_beijing_symbol(str(symbol), None if _isna(exchange) else str(exchange))
+                for symbol, exchange in zip(out["symbol"], out["exchange"])
+            ]
+        else:
+            keep = [not is_beijing_symbol(str(symbol)) for symbol in out["symbol"]]
+        out = out.loc[pd.Series(keep, index=out.index)]
+    out = out.drop_duplicates("symbol")
+    return out[columns].reset_index(drop=True)
+
+
+def map_st_symbols(raw: pd.DataFrame) -> set[str]:
+    """风险警示板当前代码。空表表示这份快照里没有 ST，不是「忘记查询」。"""
+    if raw is None or raw.empty:
+        return set()
+    code_col = _pick(raw, "代码", "code", "symbol", "证券代码")
+    if code_col is None:
+        raise ValueError(f"ST 列表无法识别代码列，实际列: {list(raw.columns)}")
+    found: set[str] = set()
+    for value in raw[code_col].tolist():
+        if value is None or _isna(value):
+            continue
+        text = str(value).strip()
+        if text == "" or text.lower() in {"nan", "none"}:
+            continue
+        found.add(to_exchange_symbol(text))
+    return found
 
 
 def snapshot_constituents(symbols: list[str], index_code: str, fetch_date: date) -> pd.DataFrame:
@@ -462,6 +557,22 @@ class AkshareClient:
         digits = symbol.split(".")[0]
         return ak.stock_history_dividend_detail(symbol=digits, indicator="分红")
 
+    def a_share_list(self) -> pd.DataFrame:
+        """当前在市沪深京 A 股代码和简称。免费接口，不是付费数据源。
+
+        ``stock_info_a_code_name`` 拼的是上交所主板 A 股、科创板、深交所 A 股列表和北交所挂牌。
+        不含 ETF、不含 B 股、不含已退市。退市要另调 ``stock_info_sh_delist`` / ``stock_info_sz_delist``，这里不调。
+        """
+        return _ak().stock_info_a_code_name()
+
+    def st_list(self) -> pd.DataFrame:
+        """当前沪深风险警示板。免费接口 ``stock_zh_a_st_em``，列含代码、名称。
+
+        这是抓取当日的快照，不是逐日时点历史。筛选范围是沪深（不含北交所）。
+        1.16.51 之前的 AKShare 曾把这张表截成 100 条，依赖里要求不低于该版本。
+        """
+        return _ak().stock_zh_a_st_em()
+
 
 def _ak():
     try:
@@ -487,6 +598,7 @@ class AkshareProvider:
         with_fundamentals: bool = True,
         with_splits: bool = True,
         progress: bool = True,
+        name_map: dict[str, str] | None = None,
     ) -> FixtureBundle:
         import socket
 
@@ -502,9 +614,37 @@ class AkshareProvider:
                 with_fundamentals=with_fundamentals,
                 with_splits=with_splits,
                 progress=progress,
+                name_map=name_map,
             )
         finally:
             socket.setdefaulttimeout(old_timeout)
+
+    def list_a_share_universe(self, *, include_bj: bool = False) -> pd.DataFrame:
+        """展开「全部 A 股」筛选池。见 ``A_SHARE_UNIVERSE_NOTE``。"""
+        if not hasattr(self.client, "a_share_list"):
+            raise RuntimeError("行情客户端没有 a_share_list，无法展开全部 A 股")
+        raw = self.client.a_share_list()
+        if raw is None or not isinstance(raw, pd.DataFrame) or raw.empty:
+            raise RuntimeError("全部 A 股名单为空")
+        selected = select_screening_universe(map_a_share_codes(raw), include_bj=include_bj)
+        if selected.empty:
+            raise RuntimeError("全部 A 股名单在剔除 ETF 或北交所后为空")
+        return selected
+
+    def _require_st_symbols(self) -> set[str]:
+        """当前 ST 代码。拿不到名单就失败，避免把 is_st 全部写成 0。"""
+        if not hasattr(self.client, "st_list"):
+            raise RuntimeError("行情客户端没有 st_list，已中止，避免把 is_st 全部写成 0")
+        try:
+            raw = self.client.st_list()
+        except Exception as exc:
+            raise RuntimeError(f"无法取得当前 ST 列表，已中止，避免把 is_st 全部写成 0。{exc}") from exc
+        if not isinstance(raw, pd.DataFrame):
+            raise RuntimeError("ST 列表返回无效，已中止，避免把 is_st 全部写成 0")
+        try:
+            return map_st_symbols(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"ST 列表无法使用，已中止，避免把 is_st 全部写成 0。{exc}") from exc
 
     def _fetch_impl(
         self,
@@ -516,8 +656,11 @@ class AkshareProvider:
         with_fundamentals: bool = True,
         with_splits: bool = True,
         progress: bool = True,
+        name_map: dict[str, str] | None = None,
     ) -> FixtureBundle:
         fetch_date = fetch_date or end
+        st_symbols = self._require_st_symbols()
+        names = {str(key): str(value) for key, value in (name_map or {}).items() if value}
         # 空字符串和纯空白都不是指数代码，单票入库不会在这里补沪深300成分。
         index_code = str(index_code).strip() if index_code is not None else ""
         index_code = index_code or None
@@ -534,6 +677,11 @@ class AkshareProvider:
         bar_parts = []
         fund_parts = []
         errors = []
+        if not st_symbols:
+            errors.append(
+                "当前 ST 列表为空，本次 is_st 全部写 0。"
+                "请确认 stock_zh_a_st_em 没有被截断；这不是时点 ST 历史。"
+            )
         start_text = start.strftime("%Y%m%d")
         end_text = end.strftime("%Y%m%d")
         total = len(symbols)
@@ -567,14 +715,14 @@ class AkshareProvider:
                 symbol_rows.append(
                     {
                         "symbol": symbol,
-                        "name": symbol,
+                        "name": names.get(symbol) or symbol,
                         "asset_type": asset_type,
                         "exchange": symbol.split(".")[-1],
                         "list_date": mapped["date"].min().isoformat(),
                         "delist_date": "",
                         "lot_size": lot_size,
                         "limit_pct": limit_pct,
-                        "is_st": 0,
+                        "is_st": 1 if symbol in st_symbols else 0,
                     }
                 )
                 if with_fundamentals and asset_type == "stock":
